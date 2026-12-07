@@ -1,5 +1,6 @@
 use colored::Colorize;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
@@ -21,10 +22,10 @@ pub struct Finding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extra: Option<std::collections::HashMap<String, String>>,
+    pub extra: Option<HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Critical,
@@ -50,11 +51,17 @@ pub struct OutputWriter {
     file: Mutex<Option<File>>,
     format: String,
     no_color: bool,
+    ai_mode: bool,
     findings: Mutex<Vec<Finding>>,
 }
 
 impl OutputWriter {
-    pub fn new(path: Option<&str>, format: &str, no_color: bool) -> anyhow::Result<Self> {
+    pub fn new(
+        path: Option<&str>,
+        format: &str,
+        no_color: bool,
+        ai_mode: bool,
+    ) -> anyhow::Result<Self> {
         let file = if let Some(p) = path {
             Some(File::create(p)?)
         } else {
@@ -64,14 +71,21 @@ impl OutputWriter {
         Ok(Self {
             file: Mutex::new(file),
             format: format.to_string(),
-            no_color,
+            no_color: no_color || ai_mode,
+            ai_mode,
             findings: Mutex::new(Vec::new()),
         })
     }
 
+    pub fn is_ai(&self) -> bool {
+        self.ai_mode
+    }
+
     pub fn write(&self, f: Finding) {
-        let line = self.format_finding(&f);
-        println!("{line}");
+        if !self.ai_mode {
+            let line = self.format_finding(&f);
+            println!("{line}");
+        }
 
         if let Ok(mut file) = self.file.lock() {
             if let Some(ref mut file) = *file {
@@ -94,6 +108,9 @@ impl OutputWriter {
     }
 
     pub fn info(&self, msg: &str) {
+        if self.ai_mode {
+            return;
+        }
         if self.no_color {
             println!("[*] {msg}");
         } else {
@@ -102,6 +119,9 @@ impl OutputWriter {
     }
 
     pub fn success(&self, msg: &str) {
+        if self.ai_mode {
+            return;
+        }
         if self.no_color {
             println!("[+] {msg}");
         } else {
@@ -110,6 +130,9 @@ impl OutputWriter {
     }
 
     pub fn warn(&self, msg: &str) {
+        if self.ai_mode {
+            return;
+        }
         if self.no_color {
             eprintln!("[!] {msg}");
         } else {
@@ -118,6 +141,9 @@ impl OutputWriter {
     }
 
     pub fn error(&self, msg: &str) {
+        if self.ai_mode {
+            return;
+        }
         if self.no_color {
             eprintln!("[-] {msg}");
         } else {
@@ -161,7 +187,112 @@ impl OutputWriter {
         line
     }
 
+    pub fn emit_ai_report(&self) {
+        if !self.ai_mode {
+            return;
+        }
+
+        let findings = self.findings.lock().unwrap();
+
+        let mut severity_counts: HashMap<String, usize> = HashMap::new();
+        let mut type_counts: HashMap<String, usize> = HashMap::new();
+
+        for f in findings.iter() {
+            *severity_counts
+                .entry(f.severity.to_string())
+                .or_insert(0) += 1;
+            *type_counts.entry(f.finding_type.clone()).or_insert(0) += 1;
+        }
+
+        // Build compact findings — deduplicate by (type, url, param), keep first
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped: Vec<&Finding> = Vec::new();
+        for f in findings.iter() {
+            let key = format!(
+                "{}|{}|{}",
+                f.finding_type,
+                f.url,
+                f.parameter.as_deref().unwrap_or("")
+            );
+            if seen.insert(key) {
+                deduped.push(f);
+            }
+        }
+
+        // Sort by severity (critical first)
+        deduped.sort_by(|a, b| a.severity.cmp(&b.severity));
+
+        // Build compact AI output
+        #[derive(Serialize)]
+        struct AiReport<'a> {
+            total: usize,
+            severity: HashMap<String, usize>,
+            types: HashMap<String, usize>,
+            findings: Vec<AiFinding<'a>>,
+        }
+
+        #[derive(Serialize)]
+        struct AiFinding<'a> {
+            #[serde(rename = "s")]
+            severity: &'a str,
+            #[serde(rename = "t")]
+            finding_type: &'a str,
+            #[serde(rename = "u")]
+            url: &'a str,
+            #[serde(rename = "p", skip_serializing_if = "Option::is_none")]
+            parameter: Option<&'a str>,
+            #[serde(rename = "v", skip_serializing_if = "Option::is_none")]
+            payload: Option<&'a str>,
+            #[serde(rename = "e", skip_serializing_if = "Option::is_none")]
+            evidence: Option<&'a str>,
+        }
+
+        let ai_findings: Vec<AiFinding> = deduped
+            .iter()
+            .filter(|f| f.severity != Severity::Info)
+            .map(|f| AiFinding {
+                severity: match f.severity {
+                    Severity::Critical => "C",
+                    Severity::High => "H",
+                    Severity::Medium => "M",
+                    Severity::Low => "L",
+                    Severity::Info => "I",
+                },
+                finding_type: &f.finding_type,
+                url: &f.url,
+                parameter: f.parameter.as_deref(),
+                payload: f.payload.as_deref(),
+                evidence: f.evidence.as_deref(),
+            })
+            .collect();
+
+        let report = AiReport {
+            total: findings.len(),
+            severity: severity_counts,
+            types: type_counts,
+            findings: ai_findings,
+        };
+
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+
+        // Also write to file if specified
+        if let Ok(mut file) = self.file.lock() {
+            if let Some(ref mut f) = *file {
+                let _ = f.write_all(
+                    serde_json::to_string_pretty(&report)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+            }
+        }
+    }
+
     pub fn close(&self) -> anyhow::Result<()> {
+        if self.ai_mode {
+            self.emit_ai_report();
+            return Ok(());
+        }
+
         if self.format == "json" {
             if let Ok(findings) = self.findings.lock() {
                 if let Ok(mut file) = self.file.lock() {

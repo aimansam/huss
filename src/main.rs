@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
+use serde::Serialize;
 
 use client::{HttpClient, HttpOptions};
 use output::OutputWriter;
@@ -69,6 +70,10 @@ struct Cli {
     /// No color output
     #[arg(long, global = true)]
     no_color: bool,
+
+    /// AI mode: compact structured output optimized for LLM context windows
+    #[arg(long, global = true)]
+    ai: bool,
 }
 
 #[derive(Subcommand)]
@@ -159,7 +164,7 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if !cli.silent {
+    if !cli.silent && !cli.ai {
         eprintln!("{}", BANNER.cyan());
     }
 
@@ -188,23 +193,30 @@ async fn main() -> Result<()> {
     };
 
     let client = HttpClient::new(http_opts)?;
+    let effective_silent = cli.silent || cli.ai;
     let writer = Arc::new(OutputWriter::new(
         cli.output.as_deref(),
         &cli.format,
         cli.no_color,
+        cli.ai,
     )?);
 
     match cli.command {
         Commands::Subs { domain } => {
-            if !cli.silent {
-                writer.info(&format!("Enumerating subdomains for {domain}"));
-            }
-            let enumerator = recon::SubdomainEnumerator::new(client, cli.silent);
+            writer.info(&format!("Enumerating subdomains for {domain}"));
+            let enumerator = recon::SubdomainEnumerator::new(client, effective_silent);
             let results = enumerator.enumerate(&domain).await?;
-            if !cli.silent {
-                writer.success(&format!("Found {} subdomains", results.len()));
-            }
-            if cli.format == "json" || cli.format == "jsonl" {
+            writer.success(&format!("Found {} subdomains", results.len()));
+
+            if cli.ai {
+                #[derive(Serialize)]
+                struct AiSubs { total: usize, domains: Vec<String> }
+                let out = AiSubs {
+                    total: results.len(),
+                    domains: results.iter().map(|r| r.domain.clone()).collect(),
+                };
+                println!("{}", serde_json::to_string(&out)?);
+            } else if cli.format == "json" || cli.format == "jsonl" {
                 for r in &results {
                     println!("{}", serde_json::to_string(r)?);
                 }
@@ -213,15 +225,27 @@ async fn main() -> Result<()> {
 
         Commands::Probe { list, target } => {
             let hosts = read_targets(list.as_deref(), target.as_deref())?;
-            if !cli.silent {
-                writer.info(&format!("Probing {} hosts", hosts.len()));
-            }
-            let prober = recon::HttpProber::new(client, cli.threads, cli.silent);
+            writer.info(&format!("Probing {} hosts", hosts.len()));
+            let prober = recon::HttpProber::new(client, cli.threads, effective_silent);
             let results = prober.probe(hosts).await;
-            if !cli.silent {
-                writer.success(&format!("{} live hosts found", results.len()));
-            }
-            if cli.format == "json" || cli.format == "jsonl" {
+            writer.success(&format!("{} live hosts found", results.len()));
+
+            if cli.ai {
+                #[derive(Serialize)]
+                struct AiProbe { total: usize, hosts: Vec<AiHost> }
+                #[derive(Serialize)]
+                struct AiHost { url: String, status: u16, title: Option<String>, tech: Vec<String> }
+                let out = AiProbe {
+                    total: results.len(),
+                    hosts: results.iter().map(|r| AiHost {
+                        url: r.url.clone(),
+                        status: r.status,
+                        title: r.title.clone(),
+                        tech: r.technologies.clone(),
+                    }).collect(),
+                };
+                println!("{}", serde_json::to_string(&out)?);
+            } else if cli.format == "json" || cli.format == "jsonl" {
                 for r in &results {
                     println!("{}", serde_json::to_string(r)?);
                 }
@@ -229,21 +253,47 @@ async fn main() -> Result<()> {
         }
 
         Commands::Crawl { url, depth } => {
-            if !cli.silent {
-                writer.info(&format!("Crawling {url} (depth: {depth})"));
-            }
-            let crawler = crawl::Crawler::new(client, cli.threads, depth, cli.silent);
+            writer.info(&format!("Crawling {url} (depth: {depth})"));
+            let crawler = crawl::Crawler::new(client, cli.threads, depth, effective_silent);
             let result = crawler.crawl(&url).await?;
-            if !cli.silent {
-                writer.success(&format!(
-                    "Found {} URLs, {} forms, {} JS files, {} endpoints",
-                    result.urls.len(),
-                    result.forms.len(),
-                    result.js_files.len(),
-                    result.endpoints.len(),
-                ));
-            }
-            if cli.format == "json" || cli.format == "jsonl" {
+            writer.success(&format!(
+                "Found {} URLs, {} forms, {} JS files, {} endpoints",
+                result.urls.len(), result.forms.len(), result.js_files.len(), result.endpoints.len(),
+            ));
+
+            if cli.ai {
+                #[derive(Serialize)]
+                struct AiCrawl {
+                    urls: usize,
+                    forms: usize,
+                    js_files: usize,
+                    endpoints: usize,
+                    parameterized_urls: Vec<String>,
+                    form_targets: Vec<AiForm>,
+                    api_endpoints: Vec<String>,
+                }
+                #[derive(Serialize)]
+                struct AiForm { action: String, method: String, params: Vec<String> }
+                let param_urls: Vec<String> = result.urls.iter()
+                    .filter(|u| u.contains('?'))
+                    .cloned()
+                    .collect();
+                let forms: Vec<AiForm> = result.forms.iter().map(|f| AiForm {
+                    action: f.action.clone(),
+                    method: f.method.clone(),
+                    params: f.inputs.iter().map(|i| i.name.clone()).collect(),
+                }).collect();
+                let out = AiCrawl {
+                    urls: result.urls.len(),
+                    forms: result.forms.len(),
+                    js_files: result.js_files.len(),
+                    endpoints: result.endpoints.len(),
+                    parameterized_urls: param_urls,
+                    form_targets: forms,
+                    api_endpoints: result.endpoints.clone(),
+                };
+                println!("{}", serde_json::to_string(&out)?);
+            } else if cli.format == "json" || cli.format == "jsonl" {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         }
@@ -261,9 +311,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("Provide --url or --list");
             };
 
-            if !cli.silent {
-                writer.info(&format!("Scanning {} URLs", urls.len()));
-            }
+            writer.info(&format!("Scanning {} URLs", urls.len()));
             let engine = scan::ScanEngine::new(client, writer.clone(), cli.threads);
             engine.scan_urls(urls).await;
         }
@@ -289,13 +337,10 @@ async fn main() -> Result<()> {
                 })
                 .unwrap_or_default();
 
-            if !cli.silent {
-                writer.info(&format!(
-                    "Fuzzing {url} ({} words, extensions: {})",
-                    words.len(),
-                    extensions
-                ));
-            }
+            writer.info(&format!(
+                "Fuzzing {url} ({} words, extensions: {})",
+                words.len(), extensions
+            ));
 
             let fuzzer = fuzz::DirFuzzer::new(
                 client,
@@ -304,68 +349,50 @@ async fn main() -> Result<()> {
                 words,
                 exts,
                 filter,
-                cli.silent,
+                effective_silent,
             );
             let results = fuzzer.fuzz(&url).await?;
-            if !cli.silent {
-                writer.success(&format!("Found {} paths", results.len()));
-            }
+            writer.success(&format!("Found {} paths", results.len()));
         }
 
         Commands::Takeover { list, domain } => {
             let domains = read_targets(list.as_deref(), domain.as_deref())?;
-            if !cli.silent {
-                writer.info(&format!("Checking {} domains for takeover", domains.len()));
-            }
-            let checker = recon::TakeoverChecker::new(client, cli.silent);
+            writer.info(&format!("Checking {} domains for takeover", domains.len()));
+            let checker = recon::TakeoverChecker::new(client, effective_silent);
             let findings = checker.check(&domains).await;
             for f in &findings {
                 writer.write(f.clone());
             }
-            if !cli.silent {
-                writer.success(&format!("{} takeover findings", findings.len()));
-            }
+            writer.success(&format!("{} takeover findings", findings.len()));
         }
 
         Commands::Auto { domain, depth } => {
-            if !cli.silent {
-                writer.info(&format!("Starting full auto scan on {domain}"));
-                eprintln!();
-                writer.info("Phase 1: Subdomain enumeration");
-            }
+            writer.info(&format!("Starting full auto scan on {domain}"));
+            writer.info("Phase 1: Subdomain enumeration");
 
-            let enumerator = recon::SubdomainEnumerator::new(client.clone(), cli.silent);
+            let enumerator = recon::SubdomainEnumerator::new(client.clone(), effective_silent);
             let subs = enumerator.enumerate(&domain).await?;
-            if !cli.silent {
-                writer.success(&format!("Found {} subdomains", subs.len()));
-                eprintln!();
-                writer.info("Phase 2: Subdomain takeover check");
-            }
+            writer.success(&format!("Found {} subdomains", subs.len()));
+            writer.info("Phase 2: Subdomain takeover check");
 
             let sub_domains: Vec<String> = subs.iter().map(|s| s.domain.clone()).collect();
-            let checker = recon::TakeoverChecker::new(client.clone(), cli.silent);
+            let checker = recon::TakeoverChecker::new(client.clone(), effective_silent);
             let takeover_findings = checker.check(&sub_domains).await;
             for f in &takeover_findings {
                 writer.write(f.clone());
             }
-            if !cli.silent {
-                writer.success(&format!("{} takeover findings", takeover_findings.len()));
-                eprintln!();
-                writer.info("Phase 3: HTTP probing");
-            }
+            writer.success(&format!("{} takeover findings", takeover_findings.len()));
+            writer.info("Phase 3: HTTP probing");
 
-            let prober = recon::HttpProber::new(client.clone(), cli.threads, cli.silent);
+            let prober = recon::HttpProber::new(client.clone(), cli.threads, effective_silent);
             let live = prober.probe(sub_domains).await;
-            if !cli.silent {
-                writer.success(&format!("{} live hosts", live.len()));
-                eprintln!();
-                writer.info("Phase 4: Crawling");
-            }
+            writer.success(&format!("{} live hosts", live.len()));
+            writer.info("Phase 4: Crawling");
 
             let mut all_urls = Vec::new();
             for host in &live {
                 let crawler =
-                    crawl::Crawler::new(client.clone(), cli.threads, depth, cli.silent);
+                    crawl::Crawler::new(client.clone(), cli.threads, depth, effective_silent);
                 if let Ok(result) = crawler.crawl(&host.url).await {
                     all_urls.extend(result.urls);
                 }
@@ -373,19 +400,13 @@ async fn main() -> Result<()> {
             all_urls.sort();
             all_urls.dedup();
 
-            if !cli.silent {
-                writer.success(&format!("Collected {} URLs", all_urls.len()));
-                eprintln!();
-                writer.info("Phase 5: Vulnerability scanning");
-            }
+            writer.success(&format!("Collected {} URLs", all_urls.len()));
+            writer.info("Phase 5: Vulnerability scanning");
 
             let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);
             engine.scan_urls(all_urls).await;
 
-            if !cli.silent {
-                eprintln!();
-                writer.success("Auto scan complete");
-            }
+            writer.success("Auto scan complete");
         }
     }
 
