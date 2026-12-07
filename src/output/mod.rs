@@ -134,9 +134,9 @@ impl OutputWriter {
             return;
         }
         if self.no_color {
-            println!("[*] {msg}");
+            eprintln!("[*] {msg}");
         } else {
-            println!("{} {msg}", "[*]".cyan());
+            eprintln!("{} {msg}", "[*]".cyan());
         }
     }
 
@@ -145,9 +145,9 @@ impl OutputWriter {
             return;
         }
         if self.no_color {
-            println!("[+] {msg}");
+            eprintln!("[+] {msg}");
         } else {
-            println!("{} {msg}", "[+]".green());
+            eprintln!("{} {msg}", "[+]".green());
         }
     }
 

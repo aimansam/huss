@@ -101,7 +101,7 @@ enum Commands {
         list: Option<String>,
 
         /// Single target
-        #[arg(short, long)]
+        #[arg(long)]
         target: Option<String>,
     },
 
@@ -252,6 +252,10 @@ async fn main() -> Result<()> {
                 for r in &results {
                     println!("{}", serde_json::to_string(r)?);
                 }
+            } else if cli.silent {
+                for r in &results {
+                    println!("{}", r.domain);
+                }
             }
         }
 
@@ -280,6 +284,10 @@ async fn main() -> Result<()> {
             } else if cli.format == "json" || cli.format == "jsonl" {
                 for r in &results {
                     println!("{}", serde_json::to_string(r)?);
+                }
+            } else if cli.silent {
+                for r in &results {
+                    println!("{}", r.url);
                 }
             }
         }
