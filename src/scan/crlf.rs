@@ -111,21 +111,26 @@ async fn check_crlf(
         }
     }
 
-    // Check for Location header injection (redirect)
-    if let Some(loc) = headers.get("location") {
-        if let Ok(v) = loc.to_str() {
-            if v.contains("evil.com") {
-                return Some(Finding {
-                    finding_type: "crlf-redirect".to_string(),
-                    severity: Severity::High,
-                    url: url.to_string(),
-                    method: Some("GET".to_string()),
-                    parameter: param.map(|s| s.to_string()),
-                    payload: Some(payload.to_string()),
-                    evidence: Some(format!("CRLF redirect to: {v}")),
-                    status_code: Some(status),
-                    extra: None,
-                });
+    // Check for Location header injection — only if the Location header
+    // is exactly or starts with our injected target (not just containing it
+    // as a query param in a normal redirect)
+    if payload.contains("Location") {
+        if let Some(loc) = headers.get("location") {
+            if let Ok(v) = loc.to_str() {
+                let v_trimmed = v.trim();
+                if v_trimmed == "https://evil.com" || v_trimmed.starts_with("https://evil.com/") {
+                    return Some(Finding {
+                        finding_type: "crlf-redirect".to_string(),
+                        severity: Severity::High,
+                        url: url.to_string(),
+                        method: Some("GET".to_string()),
+                        parameter: param.map(|s| s.to_string()),
+                        payload: Some(payload.to_string()),
+                        evidence: Some(format!("CRLF injected Location header: {v}")),
+                        status_code: Some(status),
+                        extra: None,
+                    });
+                }
             }
         }
     }

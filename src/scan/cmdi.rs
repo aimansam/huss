@@ -1,4 +1,5 @@
 use anyhow::Result;
+use regex::Regex;
 use url::Url;
 
 use super::Scanner;
@@ -122,10 +123,14 @@ impl Scanner for CmdInjectionScanner {
             return Ok(findings);
         }
 
-        // Get baseline
-        let baseline = match client.get(url).await {
+        // Get TWO baselines to gauge how much the page changes between requests
+        let baseline1 = match client.get(url).await {
             Ok(r) => r.text().await.unwrap_or_default(),
             Err(_) => return Ok(findings),
+        };
+        let baseline2 = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => baseline1.clone(),
         };
 
         for (param_name, _) in &params {
@@ -136,7 +141,40 @@ impl Scanner for CmdInjectionScanner {
                     let status = resp.status().as_u16();
                     if let Ok(body) = resp.text().await {
                         for sig in probe.signatures {
-                            if body.contains(sig) && !baseline.contains(sig) {
+                            // Must NOT appear in either baseline (dynamic pages change between requests)
+                            if body.contains(sig)
+                                && !baseline1.contains(sig)
+                                && !baseline2.contains(sig)
+                            {
+                                // For /etc/passwd sigs, require multiple passwd-format lines
+                                if sig.contains("root:") {
+                                    let passwd_lines = body.lines()
+                                        .filter(|l| {
+                                            let parts: Vec<&str> = l.split(':').collect();
+                                            parts.len() >= 6
+                                                && parts.iter().all(|p| !p.contains('<') && !p.contains('>'))
+                                        })
+                                        .count();
+                                    if passwd_lines < 3 {
+                                        continue;
+                                    }
+                                }
+                                // For uid= sigs, require the full format uid=N(name)
+                                if sig.contains("uid=") {
+                                    let re = Regex::new(r"uid=\d+\(\w+\)\s+gid=\d+").unwrap();
+                                    if !re.is_match(&body) {
+                                        continue;
+                                    }
+                                }
+                                // Confirm: re-fetch a benign value and make sure sig disappears
+                                let confirm_url = replace_param(url, param_name, "huss_safe_test");
+                                if let Ok(confirm_resp) = client.get(&confirm_url).await {
+                                    if let Ok(confirm_body) = confirm_resp.text().await {
+                                        if confirm_body.contains(sig) {
+                                            continue; // sig is in normal responses too — false positive
+                                        }
+                                    }
+                                }
                                 findings.push(Finding {
                                     finding_type: "command-injection".to_string(),
                                     severity: Severity::Critical,

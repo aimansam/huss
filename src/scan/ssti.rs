@@ -19,26 +19,24 @@ struct SstiProbe {
     engine: &'static str,
 }
 
+// Use uncommon multiplication results to avoid false positives from page content
 const SSTI_PROBES: &[SstiProbe] = &[
-    // Jinja2 / Twig / Django
-    SstiProbe { payload: "{{7*7}}", expected: "49", engine: "jinja2/twig" },
-    SstiProbe { payload: "{{7*'7'}}", expected: "7777777", engine: "jinja2" },
-    SstiProbe { payload: "${7*7}", expected: "49", engine: "freemarker/velocity" },
-    SstiProbe { payload: "#{7*7}", expected: "49", engine: "ruby-erb/java-el" },
-    SstiProbe { payload: "<%= 7*7 %>", expected: "49", engine: "erb/ejs" },
-    SstiProbe { payload: "{7*7}", expected: "49", engine: "smarty" },
-    SstiProbe { payload: "{{=7*7}}", expected: "49", engine: "handlebars" },
-    SstiProbe { payload: "#set($x=7*7)${x}", expected: "49", engine: "velocity" },
+    SstiProbe { payload: "{{91*71}}", expected: "6461", engine: "jinja2/twig" },
+    SstiProbe { payload: "{{91*'71'}}", expected: "71717171", engine: "jinja2" },
+    SstiProbe { payload: "${91*71}", expected: "6461", engine: "freemarker/velocity" },
+    SstiProbe { payload: "#{91*71}", expected: "6461", engine: "ruby-erb/java-el" },
+    SstiProbe { payload: "<%= 91*71 %>", expected: "6461", engine: "erb/ejs" },
+    SstiProbe { payload: "{91*71}", expected: "6461", engine: "smarty" },
+    SstiProbe { payload: "{{=91*71}}", expected: "6461", engine: "handlebars" },
+    SstiProbe { payload: "#set($x=91*71)${x}", expected: "6461", engine: "velocity" },
     SstiProbe { payload: "{{config}}", expected: "SECRET_KEY", engine: "jinja2-flask" },
     SstiProbe { payload: "{{settings.SECRET_KEY}}", expected: "", engine: "django" },
     SstiProbe { payload: "{{self}}", expected: "TemplateReference", engine: "jinja2" },
     SstiProbe { payload: "${T(java.lang.Runtime)}", expected: "java.lang.Runtime", engine: "spring-el" },
     SstiProbe { payload: "{{request.application.__globals__}}", expected: "__builtins__", engine: "jinja2-flask" },
-    // Polyglot
     SstiProbe { payload: "${{<%[%'\"}}%\\.", expected: "", engine: "polyglot-error" },
 ];
 
-// RCE confirmation probes — only sent after basic SSTI is confirmed
 struct RceProbe {
     payload: &'static str,
     expected: &'static str,
@@ -89,18 +87,29 @@ impl Scanner for SstiScanner {
             return Ok(findings);
         }
 
+        // Fetch baseline to check for pre-existing strings
+        let baseline = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => return Ok(findings),
+        };
+
         for (param_name, _) in &params {
             let mut confirmed_engine: Option<String> = None;
 
-            // Phase 1: detect template evaluation
             for probe in SSTI_PROBES {
                 if probe.expected.is_empty() {
+                    continue;
+                }
+
+                // Skip if the expected result already exists in baseline
+                if baseline.contains(probe.expected) {
                     continue;
                 }
 
                 let test_url = replace_param(url, param_name, probe.payload);
                 if let Ok(resp) = client.get(&test_url).await {
                     if let Ok(body) = resp.text().await {
+                        // Must contain expected result AND must NOT contain the raw payload
                         if body.contains(probe.expected) && !body.contains(probe.payload) {
                             confirmed_engine = Some(probe.engine.to_string());
                             findings.push(Finding {
@@ -131,14 +140,17 @@ impl Scanner for SstiScanner {
                     let status = resp.status().as_u16();
                     if let Ok(body) = resp.text().await {
                         let body_lower = body.to_lowercase();
+                        let baseline_lower = baseline.to_lowercase();
                         let error_sigs = [
-                            "template", "syntax error", "parse error", "jinja",
-                            "twig", "smarty", "freemarker", "velocity",
-                            "thymeleaf", "mako", "tornado", "django",
+                            "template syntax error", "jinja2.exceptions",
+                            "twig_error", "smarty_", "freemarker.core",
+                            "velocity", "thymeleaf", "mako.exceptions",
+                            "tornado.template", "django.template",
                             "expressionparser", "evaluation error",
+                            "template compilation error",
                         ];
                         for sig in error_sigs {
-                            if body_lower.contains(sig) {
+                            if body_lower.contains(sig) && !baseline_lower.contains(sig) {
                                 findings.push(Finding {
                                     finding_type: "ssti-potential".to_string(),
                                     severity: Severity::High,
@@ -166,7 +178,7 @@ impl Scanner for SstiScanner {
                     let test_url = replace_param(url, param_name, rce.payload);
                     if let Ok(resp) = client.get(&test_url).await {
                         if let Ok(body) = resp.text().await {
-                            if body.contains(rce.expected) {
+                            if body.contains(rce.expected) && !baseline.contains(rce.expected) {
                                 findings.push(Finding {
                                     finding_type: "ssti-rce".to_string(),
                                     severity: Severity::Critical,

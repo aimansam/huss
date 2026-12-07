@@ -51,6 +51,12 @@ impl Scanner for SsrfScanner {
             return Ok(findings);
         }
 
+        // Fetch baseline to filter out pre-existing strings
+        let baseline = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => return Ok(findings),
+        };
+
         for (param_name, _) in &params {
             let name_lower = param_name.to_lowercase();
             let is_interesting = SSRF_PARAM_NAMES.iter().any(|p| name_lower.contains(p));
@@ -65,19 +71,41 @@ impl Scanner for SsrfScanner {
                     let status = resp.status().as_u16();
                     if let Ok(body) = resp.text().await {
                         for sig in *signatures {
-                            if body.contains(sig) {
-                                findings.push(Finding {
-                                    finding_type: "ssrf".to_string(),
-                                    severity: Severity::Critical,
-                                    url: test_url.clone(),
-                                    method: Some("GET".to_string()),
-                                    parameter: Some(param_name.clone()),
-                                    payload: Some(payload.to_string()),
-                                    evidence: Some(format!("Internal response signature: {sig}")),
-                                    status_code: Some(status),
-                                    extra: None,
-                                });
-                                break;
+                            if body.contains(sig) && !baseline.contains(sig) {
+                                // For cloud metadata, require specific keys
+                                if payload.contains("169.254") || payload.contains("metadata.google") {
+                                    findings.push(Finding {
+                                        finding_type: "ssrf".to_string(),
+                                        severity: Severity::Critical,
+                                        url: test_url.clone(),
+                                        method: Some("GET".to_string()),
+                                        parameter: Some(param_name.clone()),
+                                        payload: Some(payload.to_string()),
+                                        evidence: Some(format!("Cloud metadata: {sig}")),
+                                        status_code: Some(status),
+                                        extra: None,
+                                    });
+                                    break;
+                                }
+                                // For localhost/127.0.0.1, check response differs significantly
+                                let size_diff = (body.len() as i64 - baseline.len() as i64).abs();
+                                if size_diff > 200 {
+                                    findings.push(Finding {
+                                        finding_type: "ssrf".to_string(),
+                                        severity: Severity::Critical,
+                                        url: test_url.clone(),
+                                        method: Some("GET".to_string()),
+                                        parameter: Some(param_name.clone()),
+                                        payload: Some(payload.to_string()),
+                                        evidence: Some(format!(
+                                            "Internal response signature: {sig} (body diff: {}B)",
+                                            size_diff
+                                        )),
+                                        status_code: Some(status),
+                                        extra: None,
+                                    });
+                                    break;
+                                }
                             }
                         }
                     }

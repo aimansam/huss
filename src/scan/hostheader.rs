@@ -30,19 +30,21 @@ impl Scanner for HostHeaderScanner {
             let resp_headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
 
-            // Check if evil host reflected in response body (password reset poisoning)
-            if body.contains(evil) {
-                findings.push(Finding {
-                    finding_type: "host-header-injection".to_string(),
-                    severity: Severity::High,
-                    url: url.to_string(),
-                    method: Some("GET".to_string()),
-                    parameter: Some("Host".to_string()),
-                    payload: Some(evil.to_string()),
-                    evidence: Some("Host header reflected in response body".to_string()),
-                    status_code: Some(status),
-                    extra: None,
-                });
+            // Check if evil host reflected in actionable context (not just HTML comments or error pages)
+            if body.contains(evil) && status != 404 && status != 400 {
+                if let Some(context) = find_reflection_context(&body, evil) {
+                    findings.push(Finding {
+                        finding_type: "host-header-injection".to_string(),
+                        severity: Severity::High,
+                        url: url.to_string(),
+                        method: Some("GET".to_string()),
+                        parameter: Some("Host".to_string()),
+                        payload: Some(evil.to_string()),
+                        evidence: Some(format!("Host reflected in {context}")),
+                        status_code: Some(status),
+                        extra: None,
+                    });
+                }
             }
 
             // Check if evil host in redirect location
@@ -70,18 +72,20 @@ impl Scanner for HostHeaderScanner {
         if let Ok(resp) = client.get_with_headers(url, &headers).await {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            if body.contains(evil) {
-                findings.push(Finding {
-                    finding_type: "host-header-injection".to_string(),
-                    severity: Severity::High,
-                    url: url.to_string(),
-                    method: Some("GET".to_string()),
-                    parameter: Some("X-Forwarded-Host".to_string()),
-                    payload: Some(evil.to_string()),
-                    evidence: Some("X-Forwarded-Host reflected in body".to_string()),
-                    status_code: Some(status),
-                    extra: None,
-                });
+            if body.contains(evil) && status != 404 && status != 400 {
+                if let Some(context) = find_reflection_context(&body, evil) {
+                    findings.push(Finding {
+                        finding_type: "host-header-injection".to_string(),
+                        severity: Severity::High,
+                        url: url.to_string(),
+                        method: Some("GET".to_string()),
+                        parameter: Some("X-Forwarded-Host".to_string()),
+                        payload: Some(evil.to_string()),
+                        evidence: Some(format!("X-Forwarded-Host reflected in {context}")),
+                        status_code: Some(status),
+                        extra: None,
+                    });
+                }
             }
         }
 
@@ -123,4 +127,49 @@ impl Scanner for HostHeaderScanner {
 
         Ok(findings)
     }
+}
+
+fn find_reflection_context(body: &str, marker: &str) -> Option<String> {
+    let lower = body.to_lowercase();
+    let marker_lower = marker.to_lowercase();
+
+    for (idx, _) in lower.match_indices(&marker_lower) {
+        let before = &body[..idx];
+        let after_start = (idx + marker.len()).min(body.len());
+        let after = &body[after_start..];
+
+        // Skip if inside an HTML comment
+        if let Some(comment_start) = before.rfind("<!--") {
+            if !before[comment_start..].contains("-->") {
+                continue;
+            }
+        }
+
+        // Check actionable contexts
+        // In an href or src attribute
+        let before_100 = &before[before.len().saturating_sub(100)..];
+        let before_lower = before_100.to_lowercase();
+        if before_lower.contains("href=") || before_lower.contains("src=") || before_lower.contains("action=") {
+            return Some("link/form attribute (password reset poisoning)".to_string());
+        }
+        // In a meta tag
+        if before_lower.contains("<meta") && !before_lower.contains('>') {
+            return Some("meta tag".to_string());
+        }
+        // In a script tag
+        if let Some(script_start) = before_lower.rfind("<script") {
+            if !before_lower[script_start..].contains("</script") {
+                return Some("script context".to_string());
+            }
+        }
+        // In a form
+        if before_lower.contains("<form") {
+            let after_100 = &after[..100.min(after.len())].to_lowercase();
+            if after_100.contains("</form") || after_100.contains("input") {
+                return Some("form action".to_string());
+            }
+        }
+    }
+    // All reflections were in non-exploitable contexts (comments, etc)
+    None
 }

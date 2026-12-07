@@ -13,16 +13,50 @@ impl SqliScanner {
     }
 }
 
-const SQLI_PAYLOADS: &[(&str, &[&str])] = &[
-    ("'", &["SQL syntax", "mysql_", "sqlite3", "ORA-", "PostgreSQL", "ODBC", "Microsoft SQL", "syntax error", "unclosed quotation"]),
-    ("\"", &["SQL syntax", "mysql_", "sqlite3", "ORA-", "PostgreSQL", "ODBC", "Microsoft SQL"]),
-    ("' OR '1'='1", &[]),
-    ("1 OR 1=1", &[]),
-    ("' UNION SELECT NULL--", &["SQL syntax", "UNION"]),
-    ("1; WAITFOR DELAY '0:0:5'--", &[]),
-    ("1' AND SLEEP(5)--", &[]),
-    ("1 AND 1=1", &[]),
-    ("1 AND 1=2", &[]),
+const SQL_ERROR_SIGS: &[&str] = &[
+    "you have an error in your sql syntax",
+    "mysql_fetch",
+    "mysql_num_rows",
+    "mysql_query",
+    "pg_query",
+    "pg_exec",
+    "sqlite3_",
+    "sqlite_error",
+    "ora-00",
+    "ora-01",
+    "ora-06512",
+    "postgresql error",
+    "psqlexception",
+    "odbc sql server driver",
+    "microsoft ole db provider for sql server",
+    "unclosed quotation mark",
+    "quoted string not properly terminated",
+    "sqlstate",
+    "sql command not properly ended",
+    "unexpected end of sql command",
+    "invalid column name",
+    "unknown column",
+    "unterminated string literal",
+    "javax.persistence",
+    "hibernate",
+    "sqlexception",
+    "sql error",
+    "warning: mysql_",
+    "warning: pg_",
+    "warning: sqlite",
+    "supplied argument is not a valid mysql",
+    "division by zero",
+];
+
+const SQLI_PAYLOADS: &[(&str, bool)] = &[
+    ("'", false),
+    ("\"", false),
+    ("' OR '1'='1", false),
+    ("' UNION SELECT NULL--", false),
+    ("1; WAITFOR DELAY '0:0:5'--", true),
+    ("1' AND SLEEP(5)--", true),
+    ("1 AND 1=1", false),
+    ("1 AND 1=2", false),
 ];
 
 #[async_trait::async_trait]
@@ -52,18 +86,50 @@ impl Scanner for SqliScanner {
             Err(_) => return Ok(findings),
         };
 
+        let baseline_lower = baseline.to_lowercase();
+
         for (param_name, original_value) in &params {
             // Error-based detection
-            for (payload, error_sigs) in SQLI_PAYLOADS {
-                let test_url = replace_param(url, param_name, payload);
+            for (payload, is_time_based) in SQLI_PAYLOADS {
+                if *is_time_based {
+                    // Time-based blind
+                    let test_url = replace_param(url, param_name, payload);
+                    let start = std::time::Instant::now();
+                    if let Ok(_resp) = client.get(&test_url).await {
+                        let elapsed = start.elapsed();
+                        if elapsed.as_secs() >= 4 {
+                            let start2 = std::time::Instant::now();
+                            let _ = client.get(&test_url).await;
+                            let elapsed2 = start2.elapsed();
+                            if elapsed2.as_secs() >= 4 {
+                                findings.push(Finding {
+                                    finding_type: "sqli-blind".to_string(),
+                                    severity: Severity::High,
+                                    url: test_url,
+                                    method: Some("GET".to_string()),
+                                    parameter: Some(param_name.clone()),
+                                    payload: Some(payload.to_string()),
+                                    evidence: Some(format!(
+                                        "Time-based: {:.1}s / {:.1}s delay",
+                                        elapsed.as_secs_f64(), elapsed2.as_secs_f64()
+                                    )),
+                                    status_code: None,
+                                    extra: None,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
 
+                let test_url = replace_param(url, param_name, payload);
                 if let Ok(resp) = client.get(&test_url).await {
                     let status = resp.status().as_u16();
                     if let Ok(body) = resp.text().await {
-                        // Check for SQL error messages
                         let body_lower = body.to_lowercase();
-                        for sig in *error_sigs {
-                            if body_lower.contains(&sig.to_lowercase()) && !baseline.to_lowercase().contains(&sig.to_lowercase()) {
+                        for sig in SQL_ERROR_SIGS {
+                            if body_lower.contains(sig) && !baseline_lower.contains(sig) {
                                 findings.push(Finding {
                                     finding_type: "sqli-error".to_string(),
                                     severity: Severity::High,
@@ -71,7 +137,7 @@ impl Scanner for SqliScanner {
                                     method: Some("GET".to_string()),
                                     parameter: Some(param_name.clone()),
                                     payload: Some(payload.to_string()),
-                                    evidence: Some(format!("SQL error signature: {sig}")),
+                                    evidence: Some(format!("SQL error: {sig}")),
                                     status_code: Some(status),
                                     extra: None,
                                 });
