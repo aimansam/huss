@@ -514,29 +514,36 @@ fn parse_findings_input(content: &str) -> Result<Vec<output::Finding>> {
         e: Option<String>,
     }
 
-    if let Ok(report) = serde_json::from_str::<AiReport>(content) {
-        let findings: Vec<output::Finding> = report
-            .findings
-            .into_iter()
-            .map(|f| output::Finding {
-                finding_type: f.t,
-                severity: match f.s.as_str() {
-                    "C" => output::Severity::Critical,
-                    "H" => output::Severity::High,
-                    "M" => output::Severity::Medium,
-                    "L" => output::Severity::Low,
-                    _ => output::Severity::Info,
-                },
-                url: f.u,
-                method: Some("GET".to_string()),
-                parameter: f.p,
-                payload: f.v,
-                evidence: f.e,
-                status_code: None,
-                extra: None,
-            })
-            .collect();
+    let try_ai_parse = |text: &str| -> Option<Vec<output::Finding>> {
+        let report: AiReport = serde_json::from_str(text).ok()?;
+        Some(report.findings.into_iter().map(|f| output::Finding {
+            finding_type: f.t,
+            severity: match f.s.as_str() {
+                "C" => output::Severity::Critical,
+                "H" => output::Severity::High,
+                "M" => output::Severity::Medium,
+                "L" => output::Severity::Low,
+                _ => output::Severity::Info,
+            },
+            url: f.u,
+            method: Some("GET".to_string()),
+            parameter: f.p,
+            payload: f.v,
+            evidence: f.e,
+            status_code: None,
+            extra: None,
+        }).collect())
+    };
+
+    if let Some(findings) = try_ai_parse(content) {
         return Ok(findings);
+    }
+
+    // Try extracting JSON block from mixed content (text lines + JSON)
+    if let Some(start) = content.find('{') {
+        if let Some(findings) = try_ai_parse(&content[start..]) {
+            return Ok(findings);
+        }
     }
 
     // Try parsing as JSONL (one finding per line)

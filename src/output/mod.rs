@@ -85,18 +85,18 @@ impl OutputWriter {
         if !self.ai_mode {
             let line = self.format_finding(&f);
             println!("{line}");
-        }
 
-        if let Ok(mut file) = self.file.lock() {
-            if let Some(ref mut file) = *file {
-                match self.format.as_str() {
-                    "json" | "jsonl" => {
-                        if let Ok(data) = serde_json::to_string(&f) {
-                            let _ = writeln!(file, "{data}");
+            if let Ok(mut file) = self.file.lock() {
+                if let Some(ref mut file) = *file {
+                    match self.format.as_str() {
+                        "json" | "jsonl" => {
+                            if let Ok(data) = serde_json::to_string(&f) {
+                                let _ = writeln!(file, "{data}");
+                            }
                         }
-                    }
-                    _ => {
-                        let _ = writeln!(file, "[{}] [{}] {}", f.severity, f.finding_type, f.url);
+                        _ => {
+                            let _ = writeln!(file, "[{}] [{}] {}", f.severity, f.finding_type, f.url);
+                        }
                     }
                 }
             }
