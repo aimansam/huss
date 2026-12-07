@@ -24,9 +24,6 @@ const XSS_PAYLOADS: &[&str] = &[
     "'-alert(1)-'",
     "\"-alert(1)-\"",
     "<details open ontoggle=alert(1)>",
-    "{{7*7}}",
-    "${7*7}",
-    "#{7*7}",
 ];
 
 #[async_trait::async_trait]
@@ -81,29 +78,6 @@ impl Scanner for XssScanner {
                         }
                     }
 
-                    // Check for template injection indicators
-                    let ssti_probes = &[("{{7*7}}", "49"), ("${7*7}", "49"), ("#{7*7}", "49")];
-                    for (probe, expected) in ssti_probes {
-                        let test_url = replace_param(url, param_name, probe);
-                        if let Ok(resp) = client.get(&test_url).await {
-                            if let Ok(body) = resp.text().await {
-                                if body.contains(expected) && !body.contains(probe) {
-                                    findings.push(Finding {
-                                        finding_type: "ssti".to_string(),
-                                        severity: Severity::Critical,
-                                        url: test_url,
-                                        method: Some("GET".to_string()),
-                                        parameter: Some(param_name.clone()),
-                                        payload: Some(probe.to_string()),
-                                        evidence: Some(format!("Template expression evaluated: {expected}")),
-                                        status_code: None,
-                                        extra: None,
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

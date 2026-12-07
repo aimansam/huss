@@ -38,6 +38,16 @@ huss probe -t target.com
 cat hosts.txt | huss probe
 ```
 
+### Subdomain Takeover
+
+Check subdomains for takeover vulnerabilities. Detects dangling CNAMEs for 20+ services (S3, Heroku, GitHub Pages, Azure, Netlify, Vercel, etc).
+
+```bash
+huss takeover -l subdomains.txt
+huss takeover -d sub.target.com
+huss subs -d target.com -s | huss takeover -l -
+```
+
 ### Crawl
 
 Spider a target. Extracts URLs, forms, parameters, JS files, and API endpoints.
@@ -49,7 +59,7 @@ huss crawl -u https://target.com -d 5
 
 ### Scan
 
-Scan URLs for vulnerabilities: XSS, SQLi, SSRF, LFI, open redirect, CORS misconfiguration, security headers, insecure cookies.
+Scan URLs for vulnerabilities across 12 modules.
 
 ```bash
 huss scan -u "https://target.com/page?id=1"
@@ -69,7 +79,7 @@ huss fuzz -u https://target.com -e php,asp,jsp,bak
 
 ### Auto
 
-Full pipeline: subdomain enumeration → HTTP probe → crawl → vulnerability scan.
+Full pipeline: subdomain enumeration → takeover check → HTTP probe → crawl → vulnerability scan.
 
 ```bash
 huss auto -d target.com
@@ -95,13 +105,26 @@ huss auto -d target.com --depth 3 -t 20 -o report.json --format json
 
 | Module | Checks |
 |--------|--------|
-| **XSS** | Reflected XSS, SSTI via parameter reflection |
+| **XSS** | Reflected XSS via parameter reflection probes |
+| **SSTI** | Server-side template injection — Jinja2, Twig, Freemarker, ERB, Smarty, Velocity, Handlebars, Spring EL + RCE confirmation |
 | **SQLi** | Error-based, boolean-based blind |
-| **SSRF** | Internal service access, cloud metadata |
+| **Command Injection** | Output-based + time-based blind (Linux/Windows) |
+| **SSRF** | Internal service access, AWS/GCP metadata |
 | **LFI** | Path traversal, PHP wrappers, double encoding |
 | **Open Redirect** | Header-based, meta refresh, JS redirect |
+| **CRLF** | Header injection, cookie injection, response splitting |
 | **CORS** | Origin reflection, wildcard, credentials leak |
+| **Host Header** | Host injection, password reset poisoning, X-Forwarded-Host, access bypass via IP spoofing headers |
+| **Prototype Pollution** | `__proto__` / `constructor.prototype` via query params, DOM sink detection |
 | **Headers** | Missing security headers, info disclosure, insecure cookies |
+
+### Recon Modules
+
+| Module | Checks |
+|--------|--------|
+| **Subdomain Enum** | crt.sh, hackertarget, alienvault, urlscan |
+| **HTTP Probe** | Live detection, title, server, tech fingerprint (15+ frameworks) |
+| **Subdomain Takeover** | Dangling CNAME detection for 20+ services (S3, Heroku, GitHub Pages, Azure, CloudFront, Netlify, Vercel, Firebase, Fastly, Shopify, etc) |
 
 ## Proxy Through Burp
 
@@ -112,8 +135,14 @@ huss scan -u "https://target.com/page?id=1" --proxy http://127.0.0.1:8080
 ## Pipeline Examples
 
 ```bash
+# Full recon → scan
+huss auto -d target.com -o report.json --format json
+
 # Subs → probe → scan
 huss subs -d target.com -s | huss probe -s | huss scan -u - -o findings.json --format json
+
+# Subs → takeover check
+huss subs -d target.com -s | huss takeover -l -
 
 # Fuzz then scan discovered paths
 huss fuzz -u https://target.com -s --format jsonl -o paths.jsonl
@@ -123,22 +152,28 @@ huss fuzz -u https://target.com -s --format jsonl -o paths.jsonl
 
 ```
 src/
-├── main.rs            # CLI entry, subcommand dispatch
-├── client.rs          # HTTP client (reqwest, TLS, proxy, cookies)
-├── output/mod.rs      # Finding output (text, JSON, JSONL)
+├── main.rs              # CLI entry, subcommand dispatch
+├── client.rs            # HTTP client (reqwest, TLS, proxy, cookies)
+├── output/mod.rs        # Finding output (text, JSON, JSONL)
 ├── recon/
-│   ├── subdomain.rs   # Passive subdomain enumeration
-│   └── httpprobe.rs   # HTTP probing + tech detection
-├── crawl/mod.rs       # Web crawler (forms, params, JS, endpoints)
+│   ├── subdomain.rs     # Passive subdomain enumeration
+│   ├── httpprobe.rs     # HTTP probing + tech detection
+│   └── takeover.rs      # Subdomain takeover detection
+├── crawl/mod.rs         # Web crawler (forms, params, JS, endpoints)
 ├── scan/
-│   ├── xss.rs         # XSS + SSTI scanner
-│   ├── sqli.rs        # SQL injection scanner
-│   ├── ssrf.rs        # SSRF scanner
-│   ├── lfi.rs         # LFI / path traversal scanner
-│   ├── openredirect.rs# Open redirect scanner
-│   ├── cors.rs        # CORS misconfiguration scanner
-│   └── headers.rs     # Security header analysis
-└── fuzz/mod.rs        # Directory / file fuzzer
+│   ├── xss.rs           # Reflected XSS scanner
+│   ├── ssti.rs          # Template injection (multi-engine + RCE)
+│   ├── sqli.rs          # SQL injection scanner
+│   ├── cmdi.rs          # OS command injection scanner
+│   ├── ssrf.rs          # SSRF scanner
+│   ├── lfi.rs           # LFI / path traversal scanner
+│   ├── openredirect.rs  # Open redirect scanner
+│   ├── crlf.rs          # CRLF injection scanner
+│   ├── cors.rs          # CORS misconfiguration scanner
+│   ├── hostheader.rs    # Host header injection + access bypass
+│   ├── prototype.rs     # Prototype pollution scanner
+│   └── headers.rs       # Security header analysis
+└── fuzz/mod.rs          # Directory / file fuzzer
 ```
 
 Adding a new scanner: implement the `Scanner` trait in `src/scan/`, register it in `src/scan/mod.rs`.

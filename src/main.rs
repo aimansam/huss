@@ -132,7 +132,18 @@ enum Commands {
         filter_status: Option<String>,
     },
 
-    /// Full pipeline: subs -> probe -> crawl -> scan
+    /// Check subdomains for takeover vulnerabilities
+    Takeover {
+        /// File with domains (one per line), or - for stdin
+        #[arg(short, long)]
+        list: Option<String>,
+
+        /// Single domain
+        #[arg(short, long)]
+        domain: Option<String>,
+    },
+
+    /// Full pipeline: subs -> probe -> takeover -> crawl -> scan
     Auto {
         /// Target domain
         #[arg(short, long)]
@@ -301,6 +312,21 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Takeover { list, domain } => {
+            let domains = read_targets(list.as_deref(), domain.as_deref())?;
+            if !cli.silent {
+                writer.info(&format!("Checking {} domains for takeover", domains.len()));
+            }
+            let checker = recon::TakeoverChecker::new(client, cli.silent);
+            let findings = checker.check(&domains).await;
+            for f in &findings {
+                writer.write(f.clone());
+            }
+            if !cli.silent {
+                writer.success(&format!("{} takeover findings", findings.len()));
+            }
+        }
+
         Commands::Auto { domain, depth } => {
             if !cli.silent {
                 writer.info(&format!("Starting full auto scan on {domain}"));
@@ -313,16 +339,27 @@ async fn main() -> Result<()> {
             if !cli.silent {
                 writer.success(&format!("Found {} subdomains", subs.len()));
                 eprintln!();
-                writer.info("Phase 2: HTTP probing");
+                writer.info("Phase 2: Subdomain takeover check");
             }
 
-            let hosts: Vec<String> = subs.iter().map(|s| s.domain.clone()).collect();
+            let sub_domains: Vec<String> = subs.iter().map(|s| s.domain.clone()).collect();
+            let checker = recon::TakeoverChecker::new(client.clone(), cli.silent);
+            let takeover_findings = checker.check(&sub_domains).await;
+            for f in &takeover_findings {
+                writer.write(f.clone());
+            }
+            if !cli.silent {
+                writer.success(&format!("{} takeover findings", takeover_findings.len()));
+                eprintln!();
+                writer.info("Phase 3: HTTP probing");
+            }
+
             let prober = recon::HttpProber::new(client.clone(), cli.threads, cli.silent);
-            let live = prober.probe(hosts).await;
+            let live = prober.probe(sub_domains).await;
             if !cli.silent {
                 writer.success(&format!("{} live hosts", live.len()));
                 eprintln!();
-                writer.info("Phase 3: Crawling");
+                writer.info("Phase 4: Crawling");
             }
 
             let mut all_urls = Vec::new();
@@ -339,7 +376,7 @@ async fn main() -> Result<()> {
             if !cli.silent {
                 writer.success(&format!("Collected {} URLs", all_urls.len()));
                 eprintln!();
-                writer.info("Phase 4: Vulnerability scanning");
+                writer.info("Phase 5: Vulnerability scanning");
             }
 
             let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);

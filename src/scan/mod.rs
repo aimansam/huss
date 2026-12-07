@@ -5,6 +5,11 @@ mod openredirect;
 mod lfi;
 mod headers;
 mod cors;
+mod ssti;
+mod cmdi;
+mod crlf;
+mod hostheader;
+mod prototype;
 
 pub use xss::XssScanner;
 pub use sqli::SqliScanner;
@@ -13,6 +18,11 @@ pub use openredirect::OpenRedirectScanner;
 pub use lfi::LfiScanner;
 pub use headers::HeaderScanner;
 pub use cors::CorsScanner;
+pub use ssti::SstiScanner;
+pub use cmdi::CmdInjectionScanner;
+pub use crlf::CrlfScanner;
+pub use hostheader::HostHeaderScanner;
+pub use prototype::PrototypePollutionScanner;
 
 use std::sync::Arc;
 
@@ -37,12 +47,17 @@ impl ScanEngine {
     pub async fn scan_url(&self, url: &str) {
         let scanners: Vec<Box<dyn Scanner + Send + Sync>> = vec![
             Box::new(XssScanner::new()),
+            Box::new(SstiScanner::new()),
             Box::new(SqliScanner::new()),
+            Box::new(CmdInjectionScanner::new()),
             Box::new(SsrfScanner::new()),
-            Box::new(OpenRedirectScanner::new()),
             Box::new(LfiScanner::new()),
-            Box::new(HeaderScanner::new()),
+            Box::new(OpenRedirectScanner::new()),
+            Box::new(CrlfScanner::new()),
             Box::new(CorsScanner::new()),
+            Box::new(HostHeaderScanner::new()),
+            Box::new(PrototypePollutionScanner::new()),
+            Box::new(HeaderScanner::new()),
         ];
 
         for scanner in scanners {
