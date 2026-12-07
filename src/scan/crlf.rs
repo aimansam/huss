@@ -43,8 +43,15 @@ impl Scanner for CrlfScanner {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
+        // Deduplicate param names
+        let mut seen_params = std::collections::HashSet::new();
+        let unique_params: Vec<&String> = params.iter()
+            .map(|(k, _)| k)
+            .filter(|k| seen_params.insert(k.to_string()))
+            .collect();
+
         // Test on parameters
-        for (param_name, _) in &params {
+        for &param_name in &unique_params {
             for payload in CRLF_PAYLOADS {
                 let test_url = replace_param(url, param_name, payload);
                 if let Some(finding) = check_crlf(client, &test_url, Some(param_name), payload).await {

@@ -93,7 +93,14 @@ impl Scanner for SstiScanner {
             Err(_) => return Ok(findings),
         };
 
-        for (param_name, _) in &params {
+        // Deduplicate param names
+        let mut seen_params = std::collections::HashSet::new();
+        let unique_params: Vec<&String> = params.iter()
+            .map(|(k, _)| k)
+            .filter(|k| seen_params.insert(k.to_string()))
+            .collect();
+
+        for &param_name in &unique_params {
             let mut confirmed_engine: Option<String> = None;
 
             for probe in SSTI_PROBES {

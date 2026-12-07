@@ -44,8 +44,15 @@ impl Scanner for XssScanner {
             return Ok(findings);
         }
 
+        // Deduplicate param names (some URLs have repeated params like fr=x&fr=y)
+        let mut seen_params = std::collections::HashSet::new();
+        let unique_params: Vec<&String> = params.iter()
+            .map(|(k, _)| k)
+            .filter(|k| seen_params.insert(k.to_string()))
+            .collect();
+
         // Phase 1: Check for reflection
-        for (param_name, _) in &params {
+        for &param_name in &unique_params {
             let probe = "huss_xss_probe";
             let test_url = replace_param(url, param_name, probe);
 
@@ -59,17 +66,27 @@ impl Scanner for XssScanner {
                     for payload in XSS_PAYLOADS {
                         let attack_url = replace_param(url, param_name, payload);
                         if let Ok(resp) = client.get(&attack_url).await {
+                            let status = resp.status().as_u16();
                             if let Ok(body) = resp.text().await {
+                                // Skip empty responses (connection dropped)
+                                if body.len() < 100 {
+                                    continue;
+                                }
                                 if body.contains(payload) {
+                                    // Verify the payload is in HTML body context, not just
+                                    // in a URL/href attribute echoing the request
+                                    if !is_in_html_context(&body, payload) {
+                                        continue;
+                                    }
                                     findings.push(Finding {
                                         finding_type: "xss-reflected".to_string(),
                                         severity: Severity::High,
                                         url: attack_url,
                                         method: Some("GET".to_string()),
-                                        parameter: Some(param_name.clone()),
+                                        parameter: Some(param_name.to_string()),
                                         payload: Some(payload.to_string()),
                                         evidence: Some("Payload reflected unescaped in response".to_string()),
-                                        status_code: None,
+                                        status_code: Some(status),
                                         extra: None,
                                     });
                                     break;
@@ -84,6 +101,42 @@ impl Scanner for XssScanner {
 
         Ok(findings)
     }
+}
+
+fn is_in_html_context(body: &str, payload: &str) -> bool {
+    for (idx, _) in body.match_indices(payload) {
+        let before = &body[..idx];
+        // Skip if inside an HTML tag attribute value that looks like a URL
+        // e.g. href="...payload..." or action="...payload..."
+        let before_100 = &before[before.len().saturating_sub(200)..];
+        let before_lower = before_100.to_lowercase();
+
+        // If the payload appears inside an href/src/action URL attribute, check if
+        // it's URL-encoded context (not exploitable without additional decode)
+        if let Some(attr_pos) = before_lower.rfind("href=") {
+            let attr_chunk = &before_100[attr_pos..];
+            // Count quotes — if odd, we're inside the attribute value
+            let quote_count = attr_chunk.chars().filter(|c| *c == '"' || *c == '\'').count();
+            if quote_count % 2 == 1 {
+                // Inside an href attribute — check if it's a URL context
+                // Only skip if the payload doesn't break out of the attribute
+                if !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
+                    continue;
+                }
+            }
+        }
+
+        // If inside an HTML comment, skip
+        if let Some(comment_start) = before.rfind("<!--") {
+            if !before[comment_start..].contains("-->") {
+                continue;
+            }
+        }
+
+        // Found in a real HTML context
+        return true;
+    }
+    false
 }
 
 fn replace_param(url: &str, param: &str, value: &str) -> String {

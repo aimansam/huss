@@ -88,7 +88,13 @@ impl Scanner for SqliScanner {
 
         let baseline_lower = baseline.to_lowercase();
 
-        for (param_name, original_value) in &params {
+        // Deduplicate param names
+        let mut seen_params = std::collections::HashSet::new();
+        let unique_params: Vec<(String, String)> = params.into_iter()
+            .filter(|(k, _)| seen_params.insert(k.to_string()))
+            .collect();
+
+        for (param_name, original_value) in &unique_params {
             // Error-based detection
             for (payload, is_time_based) in SQLI_PAYLOADS {
                 if *is_time_based {
@@ -160,7 +166,11 @@ impl Scanner for SqliScanner {
                 let true_body = true_resp.text().await.unwrap_or_default();
                 let false_body = false_resp.text().await.unwrap_or_default();
 
-                if true_body.len() != false_body.len()
+                // All three responses must have meaningful content (not empty/dropped)
+                if true_body.len() > 500
+                    && false_body.len() > 500
+                    && baseline.len() > 500
+                    && true_body.len() != false_body.len()
                     && (true_body.len() as i64 - baseline.len() as i64).abs() < 100
                     && (true_body.len() as i64 - false_body.len() as i64).abs() > 50
                 {
