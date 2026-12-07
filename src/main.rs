@@ -1,0 +1,391 @@
+mod client;
+mod crawl;
+mod fuzz;
+mod output;
+mod recon;
+mod scan;
+
+use std::io::{self, BufRead};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use colored::Colorize;
+
+use client::{HttpClient, HttpOptions};
+use output::OutputWriter;
+
+const BANNER: &str = r#"
+   __ __
+  / // /__ _____ ___
+ / _  / _ `(_-<_-<
+/_//_/\_,_/___/___/
+  web pentest toolkit
+"#;
+
+#[derive(Parser)]
+#[command(name = "huss", version, about = "Web penetration testing toolkit for bug bounty")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+
+    /// Number of concurrent threads
+    #[arg(short = 't', long, default_value = "10", global = true)]
+    threads: usize,
+
+    /// Request timeout in seconds
+    #[arg(long, default_value = "10", global = true)]
+    timeout: u64,
+
+    /// HTTP proxy (e.g. http://127.0.0.1:8080)
+    #[arg(long, global = true)]
+    proxy: Option<String>,
+
+    /// Custom User-Agent
+    #[arg(long, global = true)]
+    user_agent: Option<String>,
+
+    /// Custom headers (key:value)
+    #[arg(short = 'H', long = "header", global = true)]
+    headers: Vec<String>,
+
+    /// Follow redirects
+    #[arg(short = 'L', long, global = true)]
+    follow_redirects: bool,
+
+    /// Output file
+    #[arg(short = 'o', long, global = true)]
+    output: Option<String>,
+
+    /// Output format (text, json, jsonl)
+    #[arg(long, default_value = "text", global = true)]
+    format: String,
+
+    /// Silent mode
+    #[arg(short = 's', long, global = true)]
+    silent: bool,
+
+    /// No color output
+    #[arg(long, global = true)]
+    no_color: bool,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Enumerate subdomains for a domain
+    Subs {
+        /// Target domain
+        #[arg(short, long)]
+        domain: String,
+    },
+
+    /// Probe hosts for live HTTP services
+    Probe {
+        /// File with hosts (one per line), or - for stdin
+        #[arg(short, long)]
+        list: Option<String>,
+
+        /// Single target
+        #[arg(short, long)]
+        target: Option<String>,
+    },
+
+    /// Crawl a target URL
+    Crawl {
+        /// Target URL
+        #[arg(short, long)]
+        url: String,
+
+        /// Maximum crawl depth
+        #[arg(short, long, default_value = "3")]
+        depth: usize,
+    },
+
+    /// Scan URLs for vulnerabilities
+    Scan {
+        /// Target URL(s), or - for stdin
+        #[arg(short, long)]
+        url: Option<String>,
+
+        /// File with URLs (one per line)
+        #[arg(short, long)]
+        list: Option<String>,
+    },
+
+    /// Fuzz directories and files
+    Fuzz {
+        /// Target base URL
+        #[arg(short, long)]
+        url: String,
+
+        /// Custom wordlist file
+        #[arg(short, long)]
+        wordlist: Option<String>,
+
+        /// File extensions to append (comma-separated)
+        #[arg(short, long, default_value = "php,html,js,txt,bak")]
+        extensions: String,
+
+        /// Status codes to filter out (comma-separated)
+        #[arg(long)]
+        filter_status: Option<String>,
+    },
+
+    /// Full pipeline: subs -> probe -> crawl -> scan
+    Auto {
+        /// Target domain
+        #[arg(short, long)]
+        domain: String,
+
+        /// Crawl depth
+        #[arg(long, default_value = "2")]
+        depth: usize,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if !cli.silent {
+        eprintln!("{}", BANNER.cyan());
+    }
+
+    let custom_headers: Vec<(String, String)> = cli
+        .headers
+        .iter()
+        .filter_map(|h| {
+            let parts: Vec<&str> = h.splitn(2, ':').collect();
+            if parts.len() == 2 {
+                Some((parts[0].trim().to_string(), parts[1].trim().to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let http_opts = HttpOptions {
+        timeout: Duration::from_secs(cli.timeout),
+        follow_redirects: cli.follow_redirects,
+        max_redirects: 5,
+        proxy: cli.proxy.clone(),
+        user_agent: cli.user_agent.clone().unwrap_or_else(|| {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36".to_string()
+        }),
+        headers: custom_headers,
+    };
+
+    let client = HttpClient::new(http_opts)?;
+    let writer = Arc::new(OutputWriter::new(
+        cli.output.as_deref(),
+        &cli.format,
+        cli.no_color,
+    )?);
+
+    match cli.command {
+        Commands::Subs { domain } => {
+            if !cli.silent {
+                writer.info(&format!("Enumerating subdomains for {domain}"));
+            }
+            let enumerator = recon::SubdomainEnumerator::new(client, cli.silent);
+            let results = enumerator.enumerate(&domain).await?;
+            if !cli.silent {
+                writer.success(&format!("Found {} subdomains", results.len()));
+            }
+            if cli.format == "json" || cli.format == "jsonl" {
+                for r in &results {
+                    println!("{}", serde_json::to_string(r)?);
+                }
+            }
+        }
+
+        Commands::Probe { list, target } => {
+            let hosts = read_targets(list.as_deref(), target.as_deref())?;
+            if !cli.silent {
+                writer.info(&format!("Probing {} hosts", hosts.len()));
+            }
+            let prober = recon::HttpProber::new(client, cli.threads, cli.silent);
+            let results = prober.probe(hosts).await;
+            if !cli.silent {
+                writer.success(&format!("{} live hosts found", results.len()));
+            }
+            if cli.format == "json" || cli.format == "jsonl" {
+                for r in &results {
+                    println!("{}", serde_json::to_string(r)?);
+                }
+            }
+        }
+
+        Commands::Crawl { url, depth } => {
+            if !cli.silent {
+                writer.info(&format!("Crawling {url} (depth: {depth})"));
+            }
+            let crawler = crawl::Crawler::new(client, cli.threads, depth, cli.silent);
+            let result = crawler.crawl(&url).await?;
+            if !cli.silent {
+                writer.success(&format!(
+                    "Found {} URLs, {} forms, {} JS files, {} endpoints",
+                    result.urls.len(),
+                    result.forms.len(),
+                    result.js_files.len(),
+                    result.endpoints.len(),
+                ));
+            }
+            if cli.format == "json" || cli.format == "jsonl" {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
+
+        Commands::Scan { url, list } => {
+            let urls = if let Some(url) = url {
+                if url == "-" {
+                    read_stdin()?
+                } else {
+                    vec![url]
+                }
+            } else if let Some(list) = list {
+                read_lines(&list)?
+            } else {
+                anyhow::bail!("Provide --url or --list");
+            };
+
+            if !cli.silent {
+                writer.info(&format!("Scanning {} URLs", urls.len()));
+            }
+            let engine = scan::ScanEngine::new(client, writer.clone(), cli.threads);
+            engine.scan_urls(urls).await;
+        }
+
+        Commands::Fuzz {
+            url,
+            wordlist,
+            extensions,
+            filter_status,
+        } => {
+            let words = if let Some(path) = wordlist {
+                read_lines(&path)?
+            } else {
+                fuzz::BUILTIN_WORDLIST.iter().map(|s| s.to_string()).collect()
+            };
+
+            let exts: Vec<String> = extensions.split(',').map(|s| s.trim().to_string()).collect();
+            let filter: Vec<u16> = filter_status
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|c| c.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if !cli.silent {
+                writer.info(&format!(
+                    "Fuzzing {url} ({} words, extensions: {})",
+                    words.len(),
+                    extensions
+                ));
+            }
+
+            let fuzzer = fuzz::DirFuzzer::new(
+                client,
+                writer.clone(),
+                cli.threads,
+                words,
+                exts,
+                filter,
+                cli.silent,
+            );
+            let results = fuzzer.fuzz(&url).await?;
+            if !cli.silent {
+                writer.success(&format!("Found {} paths", results.len()));
+            }
+        }
+
+        Commands::Auto { domain, depth } => {
+            if !cli.silent {
+                writer.info(&format!("Starting full auto scan on {domain}"));
+                eprintln!();
+                writer.info("Phase 1: Subdomain enumeration");
+            }
+
+            let enumerator = recon::SubdomainEnumerator::new(client.clone(), cli.silent);
+            let subs = enumerator.enumerate(&domain).await?;
+            if !cli.silent {
+                writer.success(&format!("Found {} subdomains", subs.len()));
+                eprintln!();
+                writer.info("Phase 2: HTTP probing");
+            }
+
+            let hosts: Vec<String> = subs.iter().map(|s| s.domain.clone()).collect();
+            let prober = recon::HttpProber::new(client.clone(), cli.threads, cli.silent);
+            let live = prober.probe(hosts).await;
+            if !cli.silent {
+                writer.success(&format!("{} live hosts", live.len()));
+                eprintln!();
+                writer.info("Phase 3: Crawling");
+            }
+
+            let mut all_urls = Vec::new();
+            for host in &live {
+                let crawler =
+                    crawl::Crawler::new(client.clone(), cli.threads, depth, cli.silent);
+                if let Ok(result) = crawler.crawl(&host.url).await {
+                    all_urls.extend(result.urls);
+                }
+            }
+            all_urls.sort();
+            all_urls.dedup();
+
+            if !cli.silent {
+                writer.success(&format!("Collected {} URLs", all_urls.len()));
+                eprintln!();
+                writer.info("Phase 4: Vulnerability scanning");
+            }
+
+            let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);
+            engine.scan_urls(all_urls).await;
+
+            if !cli.silent {
+                eprintln!();
+                writer.success("Auto scan complete");
+            }
+        }
+    }
+
+    writer.close()?;
+    Ok(())
+}
+
+fn read_targets(list: Option<&str>, target: Option<&str>) -> Result<Vec<String>> {
+    if let Some(t) = target {
+        return Ok(vec![t.to_string()]);
+    }
+    if let Some(path) = list {
+        if path == "-" {
+            return read_stdin();
+        }
+        return read_lines(path);
+    }
+    read_stdin()
+}
+
+fn read_lines(path: &str) -> Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)?;
+    Ok(content
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+fn read_stdin() -> Result<Vec<String>> {
+    let stdin = io::stdin();
+    let lines: Vec<String> = stdin
+        .lock()
+        .lines()
+        .filter_map(|l| l.ok())
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    Ok(lines)
+}

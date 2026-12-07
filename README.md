@@ -1,0 +1,148 @@
+# huss
+
+Fast web penetration testing toolkit for bug bounty hunters. Single binary, modular, built in Rust.
+
+## Install
+
+```bash
+# From source
+cargo install --path .
+
+# Or
+make install
+```
+
+## Usage
+
+```
+huss [OPTIONS] <COMMAND>
+```
+
+### Subdomains
+
+Passive subdomain enumeration from multiple sources (crt.sh, hackertarget, alienvault, urlscan).
+
+```bash
+huss subs -d target.com
+huss subs -d target.com -o subs.txt
+huss subs -d target.com --format json -o subs.json
+```
+
+### HTTP Probe
+
+Probe hosts for live HTTP services. Detects status, title, server, technologies.
+
+```bash
+huss probe -l hosts.txt
+huss probe -t target.com
+cat hosts.txt | huss probe
+```
+
+### Crawl
+
+Spider a target. Extracts URLs, forms, parameters, JS files, and API endpoints.
+
+```bash
+huss crawl -u https://target.com
+huss crawl -u https://target.com -d 5
+```
+
+### Scan
+
+Scan URLs for vulnerabilities: XSS, SQLi, SSRF, LFI, open redirect, CORS misconfiguration, security headers, insecure cookies.
+
+```bash
+huss scan -u "https://target.com/page?id=1"
+huss scan -l urls.txt -t 20
+cat urls.txt | huss scan -u -
+```
+
+### Fuzz
+
+Directory and file discovery with built-in or custom wordlist.
+
+```bash
+huss fuzz -u https://target.com
+huss fuzz -u https://target.com -w /path/to/wordlist.txt
+huss fuzz -u https://target.com -e php,asp,jsp,bak
+```
+
+### Auto
+
+Full pipeline: subdomain enumeration → HTTP probe → crawl → vulnerability scan.
+
+```bash
+huss auto -d target.com
+huss auto -d target.com --depth 3 -t 20 -o report.json --format json
+```
+
+## Global Options
+
+| Flag | Description |
+|------|-------------|
+| `-t, --threads` | Concurrent threads (default: 10) |
+| `--timeout` | Request timeout in seconds (default: 10) |
+| `--proxy` | HTTP proxy, e.g. `http://127.0.0.1:8080` |
+| `--user-agent` | Custom User-Agent |
+| `-H, --header` | Custom header (`key:value`), repeatable |
+| `-L, --follow-redirects` | Follow HTTP redirects |
+| `-o, --output` | Output file |
+| `--format` | Output format: `text`, `json`, `jsonl` |
+| `-s, --silent` | Suppress informational output |
+| `--no-color` | Disable colored output |
+
+## Scan Modules
+
+| Module | Checks |
+|--------|--------|
+| **XSS** | Reflected XSS, SSTI via parameter reflection |
+| **SQLi** | Error-based, boolean-based blind |
+| **SSRF** | Internal service access, cloud metadata |
+| **LFI** | Path traversal, PHP wrappers, double encoding |
+| **Open Redirect** | Header-based, meta refresh, JS redirect |
+| **CORS** | Origin reflection, wildcard, credentials leak |
+| **Headers** | Missing security headers, info disclosure, insecure cookies |
+
+## Proxy Through Burp
+
+```bash
+huss scan -u "https://target.com/page?id=1" --proxy http://127.0.0.1:8080
+```
+
+## Pipeline Examples
+
+```bash
+# Subs → probe → scan
+huss subs -d target.com -s | huss probe -s | huss scan -u - -o findings.json --format json
+
+# Fuzz then scan discovered paths
+huss fuzz -u https://target.com -s --format jsonl -o paths.jsonl
+```
+
+## Architecture
+
+```
+src/
+├── main.rs            # CLI entry, subcommand dispatch
+├── client.rs          # HTTP client (reqwest, TLS, proxy, cookies)
+├── output/mod.rs      # Finding output (text, JSON, JSONL)
+├── recon/
+│   ├── subdomain.rs   # Passive subdomain enumeration
+│   └── httpprobe.rs   # HTTP probing + tech detection
+├── crawl/mod.rs       # Web crawler (forms, params, JS, endpoints)
+├── scan/
+│   ├── xss.rs         # XSS + SSTI scanner
+│   ├── sqli.rs        # SQL injection scanner
+│   ├── ssrf.rs        # SSRF scanner
+│   ├── lfi.rs         # LFI / path traversal scanner
+│   ├── openredirect.rs# Open redirect scanner
+│   ├── cors.rs        # CORS misconfiguration scanner
+│   └── headers.rs     # Security header analysis
+└── fuzz/mod.rs        # Directory / file fuzzer
+```
+
+Adding a new scanner: implement the `Scanner` trait in `src/scan/`, register it in `src/scan/mod.rs`.
+
+## License
+
+MIT
