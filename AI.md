@@ -195,6 +195,8 @@ Each finding:
 | Flag | Use when |
 |------|----------|
 | `--ai` | Always. Compact JSON output. |
+| `-b` / `--bounty` | High+ severity only — skip noise, focus on payouts |
+| `--min-severity high` | Same as `-b`, or use `medium`, `critical` |
 | `--proxy http://127.0.0.1:8080` | Route through Burp for manual verification |
 | `-t 20` | Increase threads for large targets |
 | `--timeout 15` | Slow targets |

@@ -75,6 +75,14 @@ struct Cli {
     /// AI mode: compact structured output optimized for LLM context windows
     #[arg(long, global = true)]
     ai: bool,
+
+    /// Minimum severity to report: critical, high, medium, low, info
+    #[arg(long, global = true)]
+    min_severity: Option<String>,
+
+    /// Bounty mode: only show high+ severity findings (shortcut for --min-severity high)
+    #[arg(short = 'b', long, global = true)]
+    bounty: bool,
 }
 
 #[derive(Subcommand)]
@@ -210,11 +218,19 @@ async fn main() -> Result<()> {
 
     let client = HttpClient::new(http_opts)?;
     let effective_silent = cli.silent || cli.ai;
+
+    let min_severity = if cli.bounty {
+        Some(output::Severity::High)
+    } else {
+        cli.min_severity.as_deref().and_then(output::Severity::from_str)
+    };
+
     let writer = Arc::new(OutputWriter::new(
         cli.output.as_deref(),
         &cli.format,
         cli.no_color,
         cli.ai,
+        min_severity,
     )?);
 
     match cli.command {

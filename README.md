@@ -110,6 +110,8 @@ cat findings.json | huss report -i -
 | `--format` | Output format: `text`, `json`, `jsonl` |
 | `-s, --silent` | Suppress informational output |
 | `--no-color` | Disable colored output |
+| `--min-severity` | Minimum severity: `critical`, `high`, `medium`, `low`, `info` |
+| `-b, --bounty` | Bounty mode — only high+ severity (shortcut for `--min-severity high`) |
 
 ## Scan Modules
 

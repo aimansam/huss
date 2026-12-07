@@ -35,6 +35,19 @@ pub enum Severity {
     Info,
 }
 
+impl Severity {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "critical" | "crit" | "c" => Some(Severity::Critical),
+            "high" | "h" => Some(Severity::High),
+            "medium" | "med" | "m" => Some(Severity::Medium),
+            "low" | "l" => Some(Severity::Low),
+            "info" | "i" => Some(Severity::Info),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Severity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -52,6 +65,7 @@ pub struct OutputWriter {
     format: String,
     no_color: bool,
     ai_mode: bool,
+    min_severity: Option<Severity>,
     findings: Mutex<Vec<Finding>>,
 }
 
@@ -61,6 +75,7 @@ impl OutputWriter {
         format: &str,
         no_color: bool,
         ai_mode: bool,
+        min_severity: Option<Severity>,
     ) -> anyhow::Result<Self> {
         let file = if let Some(p) = path {
             Some(File::create(p)?)
@@ -73,6 +88,7 @@ impl OutputWriter {
             format: format.to_string(),
             no_color: no_color || ai_mode,
             ai_mode,
+            min_severity,
             findings: Mutex::new(Vec::new()),
         })
     }
@@ -82,6 +98,12 @@ impl OutputWriter {
     }
 
     pub fn write(&self, f: Finding) {
+        if let Some(ref min) = self.min_severity {
+            if f.severity > *min {
+                return;
+            }
+        }
+
         if !self.ai_mode {
             let line = self.format_finding(&f);
             println!("{line}");
