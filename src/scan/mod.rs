@@ -10,6 +10,7 @@ mod cmdi;
 mod crlf;
 mod hostheader;
 mod prototype;
+mod secrets;
 
 pub use xss::XssScanner;
 pub use sqli::SqliScanner;
@@ -23,6 +24,7 @@ pub use cmdi::CmdInjectionScanner;
 pub use crlf::CrlfScanner;
 pub use hostheader::HostHeaderScanner;
 pub use prototype::PrototypePollutionScanner;
+pub use secrets::SecretsScanner;
 
 use std::sync::Arc;
 
@@ -57,6 +59,7 @@ impl ScanEngine {
             Box::new(CorsScanner::new()),
             Box::new(HostHeaderScanner::new()),
             Box::new(PrototypePollutionScanner::new()),
+            Box::new(SecretsScanner::new()),
             Box::new(HeaderScanner::new()),
         ];
 

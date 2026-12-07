@@ -3,6 +3,7 @@ mod crawl;
 mod fuzz;
 mod output;
 mod recon;
+mod report;
 mod scan;
 
 use std::io::{self, BufRead};
@@ -12,7 +13,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use client::{HttpClient, HttpOptions};
 use output::OutputWriter;
@@ -157,6 +158,21 @@ enum Commands {
         /// Crawl depth
         #[arg(long, default_value = "2")]
         depth: usize,
+    },
+
+    /// Generate bug bounty report from scan results
+    Report {
+        /// Input file with scan findings (JSON from --ai or --format json)
+        #[arg(short, long)]
+        input: String,
+
+        /// Target name for the report header
+        #[arg(short, long)]
+        target: String,
+
+        /// Output format: markdown, json
+        #[arg(long, default_value = "markdown")]
+        report_format: String,
     },
 }
 
@@ -408,6 +424,35 @@ async fn main() -> Result<()> {
 
             writer.success("Auto scan complete");
         }
+
+        Commands::Report {
+            input,
+            target,
+            report_format,
+        } => {
+            let content = std::fs::read_to_string(&input)?;
+            let findings = parse_findings_input(&content)?;
+
+            let generator = report::ReportGenerator::new(&target);
+            let report = generator.generate(&findings);
+
+            match report_format.as_str() {
+                "json" => {
+                    let json = serde_json::to_string_pretty(&report)?;
+                    println!("{json}");
+                    if let Some(ref path) = cli.output {
+                        std::fs::write(path, &json)?;
+                    }
+                }
+                _ => {
+                    let md = generator.to_markdown(&report);
+                    println!("{md}");
+                    if let Some(ref path) = cli.output {
+                        std::fs::write(path, &md)?;
+                    }
+                }
+            }
+        }
     }
 
     writer.close()?;
@@ -446,4 +491,68 @@ fn read_stdin() -> Result<Vec<String>> {
         .filter(|l| !l.is_empty())
         .collect();
     Ok(lines)
+}
+
+fn parse_findings_input(content: &str) -> Result<Vec<output::Finding>> {
+    // Try parsing as array of findings (--format json output)
+    if let Ok(findings) = serde_json::from_str::<Vec<output::Finding>>(content) {
+        return Ok(findings);
+    }
+
+    // Try parsing as AI report format
+    #[derive(Deserialize)]
+    struct AiReport {
+        findings: Vec<AiFinding>,
+    }
+    #[derive(Deserialize)]
+    struct AiFinding {
+        s: String,
+        t: String,
+        u: String,
+        p: Option<String>,
+        v: Option<String>,
+        e: Option<String>,
+    }
+
+    if let Ok(report) = serde_json::from_str::<AiReport>(content) {
+        let findings: Vec<output::Finding> = report
+            .findings
+            .into_iter()
+            .map(|f| output::Finding {
+                finding_type: f.t,
+                severity: match f.s.as_str() {
+                    "C" => output::Severity::Critical,
+                    "H" => output::Severity::High,
+                    "M" => output::Severity::Medium,
+                    "L" => output::Severity::Low,
+                    _ => output::Severity::Info,
+                },
+                url: f.u,
+                method: Some("GET".to_string()),
+                parameter: f.p,
+                payload: f.v,
+                evidence: f.e,
+                status_code: None,
+                extra: None,
+            })
+            .collect();
+        return Ok(findings);
+    }
+
+    // Try parsing as JSONL (one finding per line)
+    let mut findings = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(f) = serde_json::from_str::<output::Finding>(line) {
+            findings.push(f);
+        }
+    }
+    if !findings.is_empty() {
+        return Ok(findings);
+    }
+
+    anyhow::bail!("Could not parse input as JSON findings, AI report, or JSONL")
 }

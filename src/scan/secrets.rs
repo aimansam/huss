@@ -1,0 +1,210 @@
+use anyhow::Result;
+use regex::Regex;
+
+use super::Scanner;
+use crate::client::HttpClient;
+use crate::output::{Finding, Severity};
+
+pub struct SecretsScanner {
+    patterns: Vec<SecretPattern>,
+}
+
+struct SecretPattern {
+    name: String,
+    regex: String,
+    severity: Severity,
+}
+
+impl SecretsScanner {
+    pub fn new() -> Self {
+        let raw: Vec<(&str, &str, bool)> = vec![
+            // AWS
+            ("AWS Access Key", r"AKIA[0-9A-Z]{16}", true),
+            ("AWS Secret Key", r#"(?i)aws[_\-]?secret[_\-]?access[_\-]?key\s*[=:]\s*['"]?([A-Za-z0-9/+=]{40})"#, false),
+            ("AWS MWS Key", r"amzn\.mws\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", true),
+
+            // Google
+            ("Google API Key", r"AIza[0-9A-Za-z\-_]{35}", true),
+            ("Google OAuth ID", r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com", true),
+            ("Firebase URL", r"https://[a-z0-9-]+\.firebaseio\.com", true),
+
+            // GitHub
+            ("GitHub Token", r"gh[pousr]_[A-Za-z0-9_]{36,}", true),
+            ("GitHub Classic Token", r"github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}", true),
+
+            // Stripe
+            ("Stripe Secret Key", r"sk_live_[0-9a-zA-Z]{24,}", true),
+            ("Stripe Publishable Key", r"pk_live_[0-9a-zA-Z]{24,}", true),
+
+            // Slack
+            ("Slack Token", r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*", true),
+            ("Slack Webhook", r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]{8,}/B[a-zA-Z0-9_]{8,}/[a-zA-Z0-9_]{24}", true),
+
+            // Twilio
+            ("Twilio API Key", r"SK[0-9a-fA-F]{32}", true),
+
+            // Mailgun
+            ("Mailgun API Key", r"key-[0-9a-zA-Z]{32}", true),
+
+            // Square
+            ("Square Access Token", r"sq0atp-[0-9A-Za-z\-_]{22}", true),
+            ("Square OAuth Secret", r"sq0csp-[0-9A-Za-z\-_]{43}", true),
+
+            // PayPal Braintree
+            ("PayPal Braintree Token", r"access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}", true),
+
+            // Generic secrets
+            ("Private Key", r"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----", true),
+            ("Generic API Key", r#"(?i)(?:api[_\-]?key|apikey|api_secret|api_token)\s*[=:]\s*['"]([a-zA-Z0-9\-_]{16,64})['"]"#, false),
+            ("Generic Secret", r#"(?i)(?:secret|password|passwd|pwd|token|auth_token|access_token)\s*[=:]\s*['"]([a-zA-Z0-9\-_!@#$%^&*]{8,64})['"]"#, false),
+            ("Bearer Token", r"(?i)bearer\s+[a-zA-Z0-9\-_.~+/]+=*", true),
+            ("Basic Auth", r"(?i)basic\s+[A-Za-z0-9+/=]{10,}", true),
+            ("JWT Token", r"eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*", true),
+
+            // Database
+            ("MongoDB URI", r#"mongodb(?:\+srv)?://[^\s<>"']+"#, true),
+            ("PostgreSQL URI", r#"postgres(?:ql)?://[^\s<>"']+"#, true),
+            ("MySQL URI", r#"mysql://[^\s<>"']+"#, true),
+            ("Redis URI", r#"redis://[^\s<>"']+"#, true),
+
+            // SendGrid
+            ("SendGrid API Key", r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}", true),
+
+            // Telegram
+            ("Telegram Bot Token", r"[0-9]{5,10}:[A-Za-z0-9_-]{35}", true),
+
+            // Discord
+            ("Discord Bot Token", r"[MN][A-Za-z\d]{23,}\.[\w-]{6}\.[\w-]{27}", true),
+            ("Discord Webhook", r"https://discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+", true),
+
+            // Azure
+            ("Azure Storage Key", r"(?i)DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[A-Za-z0-9+/=]{88};", true),
+
+            // Shopify
+            ("Shopify Token", r"shpat_[a-fA-F0-9]{32}", true),
+            ("Shopify Secret", r"shpss_[a-fA-F0-9]{32}", true),
+
+            // npm
+            ("npm Token", r"npm_[A-Za-z0-9]{36}", true),
+
+            // Hardcoded passwords
+            ("Hardcoded Password", r#"(?i)(?:password|passwd|pwd)\s*[=:]\s*['"]([^'"]{8,64})['"]"#, false),
+            ("Connection String", r#"(?i)(?:connection[_\-]?string|connstr|dsn)\s*[=:]\s*['"]([^'"]+)['"]"#, false),
+        ];
+
+        let patterns = raw
+            .into_iter()
+            .map(|(name, regex, is_high)| SecretPattern {
+                name: name.to_string(),
+                regex: regex.to_string(),
+                severity: if is_high {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+            })
+            .collect();
+
+        Self { patterns }
+    }
+}
+
+#[async_trait::async_trait]
+impl Scanner for SecretsScanner {
+    fn name(&self) -> &str {
+        "secrets"
+    }
+
+    async fn scan(&self, client: &HttpClient, url: &str) -> Result<Vec<Finding>> {
+        let mut findings = Vec::new();
+
+        let resp = match client.get(url).await {
+            Ok(r) => r,
+            Err(_) => return Ok(findings),
+        };
+
+        let status = resp.status().as_u16();
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(_) => return Ok(findings),
+        };
+
+        if body.len() < 20 {
+            return Ok(findings);
+        }
+
+        for pattern in &self.patterns {
+            let re = match Regex::new(&pattern.regex) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+
+            for cap in re.captures_iter(&body) {
+                let matched = cap.get(1).unwrap_or_else(|| cap.get(0).unwrap());
+                let value = matched.as_str();
+
+                if is_false_positive(value) {
+                    continue;
+                }
+
+                let redacted = redact(value);
+
+                findings.push(Finding {
+                    finding_type: "hardcoded-secret".to_string(),
+                    severity: pattern.severity.clone(),
+                    url: url.to_string(),
+                    method: Some("GET".to_string()),
+                    parameter: None,
+                    payload: Some(pattern.name.clone()),
+                    evidence: Some(format!("{}: {redacted}", pattern.name)),
+                    status_code: Some(status),
+                    extra: None,
+                });
+                break;
+            }
+        }
+
+        Ok(findings)
+    }
+}
+
+fn redact(value: &str) -> String {
+    if value.len() <= 8 {
+        return format!("{}****", &value[..2.min(value.len())]);
+    }
+    let show = 4.min(value.len() / 4);
+    format!(
+        "{}...{}",
+        &value[..show],
+        &value[value.len() - show..]
+    )
+}
+
+fn is_false_positive(value: &str) -> bool {
+    let lower = value.to_lowercase();
+
+    if lower.contains("example")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+        || lower.contains("your_")
+        || lower.contains("xxx")
+        || lower.contains("todo")
+        || lower.contains("fixme")
+        || lower.contains("insert")
+        || lower == "password"
+        || lower == "secret"
+        || lower == "token"
+    {
+        return true;
+    }
+
+    if value.len() > 4 && value.chars().all(|c| c == value.chars().next().unwrap()) {
+        return true;
+    }
+
+    if value.len() < 6 {
+        return true;
+    }
+
+    false
+}

@@ -59,7 +59,7 @@ huss crawl -u https://target.com -d 5
 
 ### Scan
 
-Scan URLs for vulnerabilities across 12 modules.
+Scan URLs for vulnerabilities across 13 modules.
 
 ```bash
 huss scan -u "https://target.com/page?id=1"
@@ -84,6 +84,16 @@ Full pipeline: subdomain enumeration → takeover check → HTTP probe → crawl
 ```bash
 huss auto -d target.com
 huss auto -d target.com --depth 3 -t 20 -o report.json --format json
+```
+
+### Report
+
+Generate bug bounty reports from scan results. Outputs markdown or JSON with CVSS 3.1 scores, CWE mapping, impact analysis, PoC, and remediation.
+
+```bash
+huss report -i findings.json -o report.md
+huss report -i findings.json --format json -o report.json
+cat findings.json | huss report -i -
 ```
 
 ## Global Options
@@ -116,6 +126,7 @@ huss auto -d target.com --depth 3 -t 20 -o report.json --format json
 | **CORS** | Origin reflection, wildcard, credentials leak |
 | **Host Header** | Host injection, password reset poisoning, X-Forwarded-Host, access bypass via IP spoofing headers |
 | **Prototype Pollution** | `__proto__` / `constructor.prototype` via query params, DOM sink detection |
+| **Secrets** | Hardcoded credentials, API keys, tokens, private keys, DB URIs (40+ patterns) |
 | **Headers** | Missing security headers, info disclosure, insecure cookies |
 
 ### Recon Modules
@@ -172,7 +183,11 @@ src/
 │   ├── cors.rs          # CORS misconfiguration scanner
 │   ├── hostheader.rs    # Host header injection + access bypass
 │   ├── prototype.rs     # Prototype pollution scanner
+│   ├── secrets.rs       # Hardcoded secrets/credentials scanner
 │   └── headers.rs       # Security header analysis
+├── report/
+│   ├── mod.rs           # Bug bounty report generator
+│   └── templates.rs     # Vuln templates (CWE, CVSS, remediation)
 └── fuzz/mod.rs          # Directory / file fuzzer
 ```
 

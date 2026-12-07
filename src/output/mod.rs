@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Finding {
     #[serde(rename = "type")]
     pub finding_type: String,
@@ -25,7 +25,7 @@ pub struct Finding {
     pub extra: Option<HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Critical,
