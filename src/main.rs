@@ -422,21 +422,43 @@ async fn main() -> Result<()> {
             writer.info("Phase 4: Crawling");
 
             let mut all_urls = Vec::new();
+            let mut scan_targets = Vec::new();
             for host in &live {
                 let crawler =
                     crawl::Crawler::new(client.clone(), cli.threads, depth, effective_silent);
                 if let Ok(result) = crawler.crawl(&host.url).await {
+                    for url in &result.urls {
+                        if url.contains('?') {
+                            scan_targets.push(url.clone());
+                        }
+                    }
+                    for form in &result.forms {
+                        if form.method == "GET" && !form.inputs.is_empty() {
+                            let params: String = form.inputs.iter()
+                                .map(|i| format!("{}=test", i.name))
+                                .collect::<Vec<_>>()
+                                .join("&");
+                            scan_targets.push(format!("{}?{}", form.action, params));
+                        }
+                    }
                     all_urls.extend(result.urls);
                 }
             }
             all_urls.sort();
             all_urls.dedup();
+            scan_targets.sort();
+            scan_targets.dedup();
 
-            writer.success(&format!("Collected {} URLs", all_urls.len()));
+            // Also scan base URLs for secrets/headers
+            for host in &live {
+                scan_targets.push(host.url.clone());
+            }
+
+            writer.success(&format!("Collected {} URLs ({} scan targets)", all_urls.len(), scan_targets.len()));
             writer.info("Phase 5: Vulnerability scanning");
 
             let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);
-            engine.scan_urls(all_urls).await;
+            engine.scan_urls(scan_targets).await;
 
             writer.success("Auto scan complete");
         }
