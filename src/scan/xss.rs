@@ -51,6 +51,12 @@ impl Scanner for XssScanner {
             .filter(|k| seen_params.insert(k.to_string()))
             .collect();
 
+        // Fetch baseline for comparison
+        let baseline = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => return Ok(findings),
+        };
+
         // Phase 1: Check for reflection
         for &param_name in &unique_params {
             let probe = "huss_xss_probe";
@@ -58,6 +64,10 @@ impl Scanner for XssScanner {
 
             if let Ok(resp) = client.get(&test_url).await {
                 if let Ok(body) = resp.text().await {
+                    // Skip tiny responses (connection dropped / blocked)
+                    if body.len() < 500 {
+                        continue;
+                    }
                     if !body.contains(probe) {
                         continue;
                     }
@@ -68,15 +78,28 @@ impl Scanner for XssScanner {
                         if let Ok(resp) = client.get(&attack_url).await {
                             let status = resp.status().as_u16();
                             if let Ok(body) = resp.text().await {
-                                // Skip empty responses (connection dropped)
-                                if body.len() < 100 {
+                                // Skip empty/tiny responses (connection dropped)
+                                if body.len() < 500 {
                                     continue;
                                 }
                                 if body.contains(payload) {
+                                    // Payload must NOT appear in baseline (not pre-existing content)
+                                    if baseline.contains(payload) {
+                                        continue;
+                                    }
                                     // Verify the payload is in HTML body context, not just
                                     // in a URL/href attribute echoing the request
                                     if !is_in_html_context(&body, payload) {
                                         continue;
+                                    }
+                                    // Confirm: re-fetch with benign value, payload should disappear
+                                    let confirm_url = replace_param(url, param_name, "huss_xss_safe");
+                                    if let Ok(confirm_resp) = client.get(&confirm_url).await {
+                                        if let Ok(confirm_body) = confirm_resp.text().await {
+                                            if confirm_body.contains(payload) {
+                                                continue; // Payload in normal responses = false positive
+                                            }
+                                        }
                                     }
                                     findings.push(Finding {
                                         finding_type: "xss-reflected".to_string(),

@@ -11,6 +11,7 @@ mod crlf;
 mod hostheader;
 mod prototype;
 mod secrets;
+mod auth;
 
 pub use xss::XssScanner;
 pub use sqli::SqliScanner;
@@ -25,6 +26,7 @@ pub use crlf::CrlfScanner;
 pub use hostheader::HostHeaderScanner;
 pub use prototype::PrototypePollutionScanner;
 pub use secrets::SecretsScanner;
+pub use auth::AuthScanner;
 
 use std::sync::Arc;
 
@@ -61,6 +63,7 @@ impl ScanEngine {
             Box::new(PrototypePollutionScanner::new()),
             Box::new(SecretsScanner::new()),
             Box::new(HeaderScanner::new()),
+            Box::new(AuthScanner::new()),
         ];
 
         for scanner in scanners {

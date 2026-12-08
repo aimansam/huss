@@ -297,6 +297,112 @@ impl VulnTemplate {
                 ],
             }),
 
+            "oauth-redirect-bypass" => Some(Self {
+                title: "OAuth Redirect URI Bypass — Account Takeover",
+                cwe_id: "CWE-601",
+                cwe_name: "URL Redirection to Untrusted Site (OAuth)",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:N",
+                cvss_score: 9.3,
+                description: "The OAuth authorization endpoint at `{url}` accepts an attacker-controlled `{param}` value. The payload `{payload}` caused the authorization server to redirect the user (along with their authorization code or access token) to an attacker-controlled domain. Evidence: {evidence}.",
+                impact: "An attacker can steal OAuth authorization codes or access tokens by tricking a victim into initiating an OAuth flow with a poisoned redirect_uri. The stolen token grants the attacker full access to the victim's account — this is a one-click account takeover. The attack can be delivered via phishing link, malicious ad, or embedded iframe.",
+                remediation: "- Implement strict exact-match validation for redirect_uri against pre-registered values\n- Do not allow partial matching, subdomain matching, or path variations\n- Reject redirect_uri values containing special characters (@, %40, .., //, \\)\n- Require HTTPS for all registered redirect URIs\n- Use PKCE (Proof Key for Code Exchange) to prevent authorization code interception",
+                references: &[
+                    "https://portswigger.net/web-security/oauth",
+                    "https://datatracker.ietf.org/doc/html/rfc6819#section-4.1",
+                    "https://cheatsheetseries.owasp.org/cheatsheets/OAuth_Cheat_Sheet.html",
+                ],
+            }),
+
+            "oauth-missing-state" => Some(Self {
+                title: "OAuth CSRF — Missing State Parameter",
+                cwe_id: "CWE-352",
+                cwe_name: "Cross-Site Request Forgery in OAuth Flow",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+                cvss_score: 8.1,
+                description: "The OAuth authorization endpoint at `{url}` processes authorization requests without a `state` parameter. Evidence: {evidence}.",
+                impact: "An attacker can perform a login CSRF attack: they initiate an OAuth flow with their own account, capture the authorization code, then trick the victim into completing the flow. The victim's session is now linked to the attacker's account — the attacker can later log in and access everything the victim stored. This is a silent account takeover that requires no credentials.",
+                remediation: "- Require a cryptographically random `state` parameter in all OAuth authorization requests\n- Validate the state parameter on the callback endpoint before exchanging the code\n- Bind the state to the user's session to prevent replay\n- Reject authorization responses with missing or invalid state",
+                references: &[
+                    "https://datatracker.ietf.org/doc/html/rfc6749#section-10.12",
+                    "https://portswigger.net/web-security/oauth#flawed-csrf-protection",
+                ],
+            }),
+
+            "oauth-implicit-flow" => Some(Self {
+                title: "OAuth Implicit Grant — Token Exposure",
+                cwe_id: "CWE-522",
+                cwe_name: "Insufficiently Protected Credentials",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N",
+                cvss_score: 8.7,
+                description: "The OAuth endpoint at `{url}` supports the implicit grant flow (response_type=token), which returns access tokens directly in the URL fragment. Evidence: {evidence}.",
+                impact: "Access tokens in URL fragments are exposed through browser history, Referer headers, proxy logs, and can be stolen via open redirects or XSS on the callback page. The OAuth Security Best Current Practice (BCP) explicitly recommends against implicit grant. An attacker who captures the token has full access to the victim's account.",
+                remediation: "- Disable the implicit grant flow (response_type=token) entirely\n- Use the authorization code flow with PKCE instead\n- If implicit flow must be supported temporarily, set short token lifetimes and restrict scopes\n- Ensure callback pages do not leak tokens via Referer (use Referrer-Policy: no-referrer)",
+                references: &[
+                    "https://datatracker.ietf.org/doc/html/draft-ietf-oauth-security-topics#section-2.1.2",
+                    "https://oauth.net/2/grant-types/implicit/",
+                ],
+            }),
+
+            "oauth-dynamic-registration" => Some(Self {
+                title: "Open OAuth Dynamic Client Registration",
+                cwe_id: "CWE-287",
+                cwe_name: "Improper Authentication",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:N",
+                cvss_score: 9.3,
+                description: "The OpenID Configuration at `{url}` exposes an open client registration endpoint. An attacker can register a malicious OAuth client with an arbitrary redirect_uri without authentication.",
+                impact: "An attacker registers a new OAuth client with their own redirect_uri, then initiates an OAuth flow targeting a victim. The victim authorizes what appears to be a legitimate request, but the authorization code/token is sent to the attacker's server. This bypasses all redirect_uri validation on existing clients and enables account takeover.",
+                remediation: "- Restrict the dynamic client registration endpoint to authenticated administrators\n- Require manual approval for new client registrations\n- If open registration is required, enforce strict redirect_uri validation and manual review\n- Monitor for suspicious client registrations",
+                references: &[
+                    "https://portswigger.net/web-security/oauth/openid#dynamic-client-registration",
+                    "https://datatracker.ietf.org/doc/html/rfc7591",
+                ],
+            }),
+
+            "oauth-jwt-confusion" => Some(Self {
+                title: "JWT Algorithm Confusion",
+                cwe_id: "CWE-327",
+                cwe_name: "Use of a Broken or Risky Cryptographic Algorithm",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+                cvss_score: 9.1,
+                description: "The JWKS endpoint exposes both symmetric and asymmetric keys, indicating potential algorithm confusion vulnerability. An attacker may be able to forge valid JWTs by using the public RSA key as an HMAC secret.",
+                impact: "An attacker can forge arbitrary JWT tokens, impersonating any user including administrators. This leads to complete authentication bypass and account takeover across the entire application.",
+                remediation: "- Explicitly specify and enforce the expected algorithm on the server side — never trust the `alg` header in the JWT\n- Use separate keys for different algorithms\n- Remove symmetric algorithm support if only asymmetric is intended\n- Use a JWT library that is not vulnerable to algorithm confusion",
+                references: &[
+                    "https://portswigger.net/web-security/jwt/algorithm-confusion",
+                    "https://auth0.com/blog/critical-vulnerabilities-in-json-web-token-libraries/",
+                ],
+            }),
+
+            "password-reset-poisoning" => Some(Self {
+                title: "Password Reset Poisoning — Account Takeover",
+                cwe_id: "CWE-640",
+                cwe_name: "Weak Password Recovery Mechanism for Forgotten Password",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+                cvss_score: 8.1,
+                description: "The password reset endpoint at `{url}` uses the `{param}` header value when generating reset links. By injecting `{payload}`, the generated password reset link will point to the attacker's domain instead of the legitimate site. Evidence: {evidence}.",
+                impact: "An attacker submits a password reset for the victim's email with a poisoned Host header. The victim receives a legitimate-looking reset email but the link points to the attacker's server. When the victim clicks the link, the attacker captures the password reset token and uses it to set a new password — full account takeover with zero authentication required.",
+                remediation: "- Hardcode the application URL in configuration — never derive it from the Host header\n- Ignore X-Forwarded-Host for URL generation unless behind a trusted proxy\n- Validate the Host header against expected values on startup\n- Use a framework that generates absolute URLs from configuration, not request headers",
+                references: &[
+                    "https://portswigger.net/web-security/host-header/exploiting/password-reset-poisoning",
+                    "https://www.skeletonscribe.net/2013/05/practical-http-host-header-attacks.html",
+                ],
+            }),
+
+            "user-enumeration" => Some(Self {
+                title: "User Enumeration via Login Response Differences",
+                cwe_id: "CWE-204",
+                cwe_name: "Observable Response Discrepancy",
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                cvss_score: 5.3,
+                description: "The login endpoint at `{url}` returns different responses for valid and invalid usernames, allowing an attacker to enumerate registered accounts. Evidence: {evidence}.",
+                impact: "An attacker can compile a list of valid usernames/email addresses, which significantly improves the success rate of credential stuffing, password spraying, and targeted phishing attacks. Combined with common password lists, this often leads to account compromise.",
+                remediation: "- Return identical response status, body, and timing for both valid and invalid credentials\n- Use a generic error message like 'Invalid credentials' for all login failures\n- Implement rate limiting and account lockout to slow enumeration attempts\n- Add CAPTCHA after repeated failed attempts",
+                references: &[
+                    "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/03-Identity_Management_Testing/04-Testing_for_Account_Enumeration_and_Guessable_User_Account",
+                    "https://cwe.mitre.org/data/definitions/204.html",
+                ],
+            }),
+
             _ => None,
         }
     }
