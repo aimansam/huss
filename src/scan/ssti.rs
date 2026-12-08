@@ -116,8 +116,28 @@ impl Scanner for SstiScanner {
                 let test_url = replace_param(url, param_name, probe.payload);
                 if let Ok(resp) = client.get(&test_url).await {
                     if let Ok(body) = resp.text().await {
+                        if body.len() < 500 {
+                            continue;
+                        }
                         // Must contain expected result AND must NOT contain the raw payload
-                        if body.contains(probe.expected) && !body.contains(probe.payload) {
+                        // For numeric results, check it appears as a standalone number
+                        // (not embedded in a hex hash like "c764615e")
+                        let has_expected = if probe.expected.chars().all(|c| c.is_ascii_digit()) {
+                            has_standalone_number(&body, probe.expected)
+                        } else {
+                            body.contains(probe.expected)
+                        };
+                        // Also verify against a fresh baseline (pages with dynamic hashes)
+                        let fresh_baseline_has = if let Ok(r) = client.get(url).await {
+                            if let Ok(b) = r.text().await {
+                                if probe.expected.chars().all(|c| c.is_ascii_digit()) {
+                                    has_standalone_number(&b, probe.expected)
+                                } else {
+                                    b.contains(probe.expected)
+                                }
+                            } else { false }
+                        } else { false };
+                        if has_expected && !body.contains(probe.payload) && !fresh_baseline_has {
                             confirmed_engine = Some(probe.engine.to_string());
                             findings.push(Finding {
                                 finding_type: "ssti".to_string(),
@@ -210,6 +230,21 @@ impl Scanner for SstiScanner {
 
         Ok(findings)
     }
+}
+
+fn has_standalone_number(body: &str, number: &str) -> bool {
+    for (idx, _) in body.match_indices(number) {
+        let before_char = if idx > 0 { body.as_bytes()[idx - 1] } else { b' ' };
+        let after_idx = idx + number.len();
+        let after_char = if after_idx < body.len() { body.as_bytes()[after_idx] } else { b' ' };
+        // The number should NOT be surrounded by hex chars or alphanumeric chars
+        let before_ok = !before_char.is_ascii_alphanumeric();
+        let after_ok = !after_char.is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn replace_param(url: &str, param: &str, value: &str) -> String {

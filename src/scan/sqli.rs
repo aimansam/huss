@@ -167,12 +167,18 @@ impl Scanner for SqliScanner {
                 let false_body = false_resp.text().await.unwrap_or_default();
 
                 // All three responses must have meaningful content (not empty/dropped)
+                // Use proportional thresholds — on a 500KB page, 100 bytes is noise
+                let page_size = baseline.len().max(1) as f64;
+                let true_vs_baseline = (true_body.len() as i64 - baseline.len() as i64).abs() as f64;
+                let true_vs_false = (true_body.len() as i64 - false_body.len() as i64).abs() as f64;
+                // true response should be ~same as baseline (<1% diff)
+                // false response should be meaningfully different (>5% diff OR >500 bytes)
                 if true_body.len() > 500
                     && false_body.len() > 500
                     && baseline.len() > 500
                     && true_body.len() != false_body.len()
-                    && (true_body.len() as i64 - baseline.len() as i64).abs() < 100
-                    && (true_body.len() as i64 - false_body.len() as i64).abs() > 50
+                    && (true_vs_baseline / page_size) < 0.01
+                    && (true_vs_false / page_size) > 0.05
                 {
                     findings.push(Finding {
                         finding_type: "sqli-boolean".to_string(),

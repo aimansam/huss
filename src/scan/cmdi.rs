@@ -123,12 +123,16 @@ impl Scanner for CmdInjectionScanner {
             return Ok(findings);
         }
 
-        // Get TWO baselines to gauge how much the page changes between requests
+        // Get THREE baselines to gauge dynamic content on pages like search engines
         let baseline1 = match client.get(url).await {
             Ok(r) => r.text().await.unwrap_or_default(),
             Err(_) => return Ok(findings),
         };
         let baseline2 = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => baseline1.clone(),
+        };
+        let baseline3 = match client.get(url).await {
             Ok(r) => r.text().await.unwrap_or_default(),
             Err(_) => baseline1.clone(),
         };
@@ -148,10 +152,11 @@ impl Scanner for CmdInjectionScanner {
                     let status = resp.status().as_u16();
                     if let Ok(body) = resp.text().await {
                         for sig in probe.signatures {
-                            // Must NOT appear in either baseline (dynamic pages change between requests)
+                            // Must NOT appear in ANY baseline (dynamic pages change between requests)
                             if body.contains(sig)
                                 && !baseline1.contains(sig)
                                 && !baseline2.contains(sig)
+                                && !baseline3.contains(sig)
                             {
                                 // For /etc/passwd sigs, require multiple passwd-format lines
                                 if sig.contains("root:") {
@@ -162,7 +167,7 @@ impl Scanner for CmdInjectionScanner {
                                                 && parts.iter().all(|p| !p.contains('<') && !p.contains('>'))
                                         })
                                         .count();
-                                    if passwd_lines < 3 {
+                                    if passwd_lines < 5 {
                                         continue;
                                     }
                                 }
@@ -173,14 +178,23 @@ impl Scanner for CmdInjectionScanner {
                                         continue;
                                     }
                                 }
-                                // Confirm: re-fetch a benign value and make sure sig disappears
-                                let confirm_url = replace_param(url, param_name, "huss_safe_test");
-                                if let Ok(confirm_resp) = client.get(&confirm_url).await {
-                                    if let Ok(confirm_body) = confirm_resp.text().await {
-                                        if confirm_body.contains(sig) {
-                                            continue; // sig is in normal responses too — false positive
+                                // Double confirm: re-fetch with two different benign values
+                                // (search engines return different results each time)
+                                let confirm_url1 = replace_param(url, param_name, "huss_safe_test");
+                                let confirm_url2 = replace_param(url, param_name, "huss_verify_check");
+                                let mut confirm_has_sig = false;
+                                for curl in [&confirm_url1, &confirm_url2] {
+                                    if let Ok(confirm_resp) = client.get(curl).await {
+                                        if let Ok(confirm_body) = confirm_resp.text().await {
+                                            if confirm_body.contains(sig) {
+                                                confirm_has_sig = true;
+                                                break;
+                                            }
                                         }
                                     }
+                                }
+                                if confirm_has_sig {
+                                    continue; // sig appears in normal responses — false positive
                                 }
                                 findings.push(Finding {
                                     finding_type: "command-injection".to_string(),

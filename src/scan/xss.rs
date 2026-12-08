@@ -51,11 +51,22 @@ impl Scanner for XssScanner {
             .filter(|k| seen_params.insert(k.to_string()))
             .collect();
 
-        // Fetch baseline for comparison
-        let baseline = match client.get(url).await {
+        // Fetch two baselines to gauge response stability
+        let baseline1 = match client.get(url).await {
             Ok(r) => r.text().await.unwrap_or_default(),
             Err(_) => return Ok(findings),
         };
+        let baseline2 = match client.get(url).await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(_) => baseline1.clone(),
+        };
+
+        // If the two baselines differ hugely, the page is too dynamic for reliable XSS detection
+        if baseline1.len() < 500 || baseline2.len() < 500 {
+            return Ok(findings);
+        }
+        let baseline_variance = (baseline1.len() as i64 - baseline2.len() as i64).abs();
+        let baseline = baseline1;
 
         // Phase 1: Check for reflection
         for &param_name in &unique_params {
@@ -129,34 +140,95 @@ impl Scanner for XssScanner {
 fn is_in_html_context(body: &str, payload: &str) -> bool {
     for (idx, _) in body.match_indices(payload) {
         let before = &body[..idx];
-        // Skip if inside an HTML tag attribute value that looks like a URL
-        // e.g. href="...payload..." or action="...payload..."
-        let before_100 = &before[before.len().saturating_sub(200)..];
-        let before_lower = before_100.to_lowercase();
+        let after_start = (idx + payload.len()).min(body.len());
 
-        // If the payload appears inside an href/src/action URL attribute, check if
-        // it's URL-encoded context (not exploitable without additional decode)
-        if let Some(attr_pos) = before_lower.rfind("href=") {
-            let attr_chunk = &before_100[attr_pos..];
-            // Count quotes — if odd, we're inside the attribute value
-            let quote_count = attr_chunk.chars().filter(|c| *c == '"' || *c == '\'').count();
-            if quote_count % 2 == 1 {
-                // Inside an href attribute — check if it's a URL context
-                // Only skip if the payload doesn't break out of the attribute
-                if !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
-                    continue;
-                }
-            }
-        }
-
-        // If inside an HTML comment, skip
+        // Skip if inside an HTML comment
         if let Some(comment_start) = before.rfind("<!--") {
             if !before[comment_start..].contains("-->") {
                 continue;
             }
         }
 
-        // Found in a real HTML context
+        // Check if inside a <script> tag
+        let before_lower_full = before.to_lowercase();
+        let in_script = {
+            let last_open = before_lower_full.rfind("<script");
+            let last_close = before_lower_full.rfind("</script");
+            match (last_open, last_close) {
+                (Some(o), Some(c)) => o > c,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+
+        if in_script {
+            // Inside a script tag — check if we're in a JSON string context
+            // where quotes are escaped (meaning we can't break out)
+            // Look for the quote before the payload
+            let near_before = &before[before.len().saturating_sub(10)..];
+            let near_after = &body[after_start..after_start.saturating_add(10).min(body.len())];
+
+            // If surrounded by JSON-style escaped quotes or regular quotes
+            let in_json_string = (near_before.ends_with("\":\"") || near_before.ends_with("\\\"")
+                || near_before.ends_with('"'))
+                && (near_after.starts_with('"') || near_after.starts_with("\\\"")
+                || near_after.starts_with("\"}"));
+
+            if in_json_string {
+                // Check if our breakout chars (", <, >) would be escaped
+                // Test: does a quote in the payload get escaped?
+                if !payload.contains('"') && !payload.contains('<') && !payload.contains('>') {
+                    // Simple payload like javascript:alert(1) — no breakout possible
+                    // from a JSON string context
+                    continue;
+                }
+                // If payload has quotes, check if they were escaped in the body
+                if payload.contains('"') {
+                    let escaped_payload = payload.replace('"', "\\\"");
+                    if body[idx.saturating_sub(5)..after_start.saturating_add(5).min(body.len())]
+                        .contains(&escaped_payload)
+                    {
+                        continue; // Quotes are escaped, can't break out
+                    }
+                }
+            }
+
+            // Inside script but NOT in escaped JSON string — could be exploitable
+            // Only if the payload contains actual JS-dangerous content
+            if payload.contains('<') || payload.contains("</script") {
+                return true;
+            }
+            // For payloads like '-alert(1)-' that could break JS string context
+            if payload.contains('\'') || payload.contains('"') {
+                // Check if quotes are escaped
+                let escaped_single = payload.replace('\'', "\\'");
+                let escaped_double = payload.replace('"', "\\\"");
+                let chunk = &body[idx.saturating_sub(2)..after_start.saturating_add(2).min(body.len())];
+                if chunk.contains(&escaped_single) || chunk.contains(&escaped_double) {
+                    continue; // Escaped, can't break out
+                }
+                return true; // Unescaped quotes in script = exploitable
+            }
+            continue; // In script but no breakout vector
+        }
+
+        // Not in script — check HTML context
+        let before_200 = &before[before.len().saturating_sub(200)..];
+        let before_lower = before_200.to_lowercase();
+
+        // If inside an href/src/action URL attribute
+        if let Some(attr_pos) = before_lower.rfind("href=") {
+            let attr_chunk = &before_200[attr_pos..];
+            let quote_count = attr_chunk.chars().filter(|c| *c == '"' || *c == '\'').count();
+            if quote_count % 2 == 1 {
+                // Inside an href attribute
+                if !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
+                    continue;
+                }
+            }
+        }
+
+        // Found in a regular HTML context — exploitable
         return true;
     }
     false
