@@ -281,14 +281,28 @@ fn is_only_url_reflected(body: &str, expected: &str, _payload: &str) -> bool {
         };
         // Also check for partially-decoded URL context: surrounding text
         // still contains %XX sequences from the same payload reflection
-        let in_payload_context = {
-            let ctx_start = idx.saturating_sub(80);
-            let ctx_end = (after_end + 80).min(body.len());
-            let ctx = &body[ctx_start..ctx_end];
-            ctx.contains("%24%7B") || ctx.contains("%7D")
-                || ctx.contains("%24") || ctx.contains("%7B")
+        let ctx_start = idx.saturating_sub(200);
+        let ctx_end = (after_end + 80).min(body.len());
+        let ctx = &body[ctx_start..ctx_end];
+        let in_payload_context = ctx.contains("%24%7B") || ctx.contains("%7D")
+            || ctx.contains("%24") || ctx.contains("%7B");
+        // Check if expected appears inside an HTML attribute (value=, href=, src=, action=)
+        // which means the server reflected the input, not evaluated it
+        let in_attr_value = {
+            let before = &body[ctx_start..*idx];
+            let before_lower = before.to_lowercase();
+            (before_lower.rfind("value=").is_some()
+                && before_lower.rfind("value=") > before_lower.rfind('>'))
+            || (before_lower.rfind("href=").is_some()
+                && before_lower.rfind("href=") > before_lower.rfind('>'))
+            || (before_lower.rfind("src=").is_some()
+                && before_lower.rfind("src=") > before_lower.rfind('>'))
+            || (before_lower.rfind("action=").is_some()
+                && before_lower.rfind("action=") > before_lower.rfind('>'))
+            || (before_lower.rfind("content=").is_some()
+                && before_lower.rfind("content=") > before_lower.rfind('>'))
         };
-        if !has_pct_before && !has_pct_after && !in_payload_context {
+        if !has_pct_before && !has_pct_after && !in_payload_context && !in_attr_value {
             return false;
         }
     }

@@ -147,7 +147,16 @@ fn is_signature_only_reflected(body: &str, sig: &str, payload: &str) -> bool {
             || context.contains("%2F%2F127.0.0.1")
             || context.contains("%2F%2Flocalhost")
             || context.contains("http%3A");
-        if !has_payload_nearby {
+        // Check if sig appears inside an HTML attribute (value=, href=, src=)
+        let before = &body[start..idx];
+        let before_lower = before.to_lowercase();
+        let in_attr = (before_lower.rfind("value=").is_some()
+            && before_lower.rfind("value=") > before_lower.rfind('>'))
+            || (before_lower.rfind("href=").is_some()
+            && before_lower.rfind("href=") > before_lower.rfind('>'))
+            || (before_lower.rfind("src=").is_some()
+            && before_lower.rfind("src=") > before_lower.rfind('>'));
+        if !has_payload_nearby && !in_attr {
             return false;
         }
     }
