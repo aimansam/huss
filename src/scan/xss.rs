@@ -216,6 +216,13 @@ fn is_in_html_context(body: &str, payload: &str) -> bool {
         let before_200 = &before[before.len().saturating_sub(200)..];
         let before_lower = before_200.to_lowercase();
 
+        // If inside a data-* attribute (not exploitable)
+        let last_gt = before_lower.rfind('>').unwrap_or(0);
+        let in_data_attr = before_lower[last_gt..].contains("data-");
+        if in_data_attr && !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
+            continue;
+        }
+
         // If inside an href/src/action URL attribute
         if let Some(attr_pos) = before_lower.rfind("href=") {
             let attr_chunk = &before_200[attr_pos..];

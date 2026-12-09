@@ -146,7 +146,10 @@ fn is_signature_only_reflected(body: &str, sig: &str, payload: &str) -> bool {
             || context.contains(&urlencoding::encode(payload).to_string())
             || context.contains("%2F%2F127.0.0.1")
             || context.contains("%2F%2Flocalhost")
-            || context.contains("http%3A");
+            || context.contains("http%3A")
+            || context.contains("%252F%252F127.0.0.1")
+            || context.contains("%252F%252Flocalhost")
+            || context.contains("http%253A");
         // Check if sig appears inside an HTML attribute (value=, href=, src=)
         let before = &body[start..idx];
         let before_lower = before.to_lowercase();
