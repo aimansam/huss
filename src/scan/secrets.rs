@@ -147,6 +147,33 @@ impl Scanner for SecretsScanner {
                     continue;
                 }
 
+                // Skip AWS keys that appear inside pre-signed S3 URLs
+                if pattern.name.contains("AWS") && value.starts_with("AKIA") {
+                    let pos = matched.start();
+                    let ctx_start = pos.saturating_sub(100);
+                    let ctx_end = (pos + value.len() + 100).min(body.len());
+                    let ctx = &body[ctx_start..ctx_end];
+                    if ctx.contains("X-Amz-Credential") || ctx.contains("x-amz-credential")
+                        || ctx.contains("X-Amz-Signature") || ctx.contains("aws4_request")
+                    {
+                        continue;
+                    }
+                }
+
+                // Skip Google Maps/client-side API keys
+                if value.starts_with("AIza") {
+                    let pos = matched.start();
+                    let ctx_start = pos.saturating_sub(100);
+                    let ctx = &body[ctx_start..pos];
+                    let ctx_lower = ctx.to_lowercase();
+                    if ctx_lower.contains("maps_api_key") || ctx_lower.contains("maps-api-key")
+                        || ctx_lower.contains("google_maps") || ctx_lower.contains("googlemaps")
+                        || ctx_lower.contains("maps.googleapis")
+                    {
+                        continue;
+                    }
+                }
+
                 let redacted = redact(value);
 
                 findings.push(Finding {

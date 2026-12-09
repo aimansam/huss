@@ -97,29 +97,41 @@ impl Scanner for HostHeaderScanner {
             "X-Rewrite-URL",
         ];
 
+        // First get baseline response without bypass headers
+        let baseline_resp = client.get(url).await;
+        let (baseline_status, baseline_len) = if let Ok(r) = baseline_resp {
+            let s = r.status().as_u16();
+            let b = r.text().await.unwrap_or_default();
+            (s, b.len())
+        } else {
+            (0, 0)
+        };
+
         for header_name in bypass_headers {
             let headers = vec![(header_name.to_string(), "127.0.0.1".to_string())];
             if let Ok(resp) = client.get_with_headers(url, &headers).await {
                 let status = resp.status().as_u16();
-                // If we get a 200 when the original might have been 403
-                if status == 200 {
-                    if let Ok(orig_resp) = client.get(url).await {
-                        let orig_status = orig_resp.status().as_u16();
-                        if orig_status == 403 || orig_status == 401 {
-                            findings.push(Finding {
-                                finding_type: "access-bypass".to_string(),
-                                severity: Severity::High,
-                                url: url.to_string(),
-                                method: Some("GET".to_string()),
-                                parameter: Some(header_name.to_string()),
-                                payload: Some("127.0.0.1".to_string()),
-                                evidence: Some(format!(
-                                    "Bypass {orig_status} → {status} via {header_name}: 127.0.0.1"
-                                )),
-                                status_code: Some(status),
-                                extra: None,
-                            });
-                        }
+                let body = resp.text().await.unwrap_or_default();
+                let body_len = body.len();
+                // Require: original was 401/403 AND bypass gives 200
+                // AND response body differs significantly (>20% size difference)
+                if status == 200 && (baseline_status == 403 || baseline_status == 401) {
+                    let size_diff = (body_len as i64 - baseline_len as i64).unsigned_abs() as usize;
+                    let min_len = baseline_len.max(body_len).max(1);
+                    if size_diff * 100 / min_len > 20 {
+                        findings.push(Finding {
+                            finding_type: "access-bypass".to_string(),
+                            severity: Severity::High,
+                            url: url.to_string(),
+                            method: Some("GET".to_string()),
+                            parameter: Some(header_name.to_string()),
+                            payload: Some("127.0.0.1".to_string()),
+                            evidence: Some(format!(
+                                "Bypass {baseline_status} → {status} via {header_name}: 127.0.0.1 (body {baseline_len}→{body_len})"
+                            )),
+                            status_code: Some(status),
+                            extra: None,
+                        });
                     }
                 }
             }

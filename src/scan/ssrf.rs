@@ -79,6 +79,11 @@ impl Scanner for SsrfScanner {
                     if let Ok(body) = resp.text().await {
                         for sig in *signatures {
                             if body.contains(sig) && !baseline.contains(sig) {
+                                // Check if the signature only appears inside URL-reflected contexts
+                                // (the payload URL echoed back in links, meta tags, etc.)
+                                if is_signature_only_reflected(&body, sig, payload) {
+                                    continue;
+                                }
                                 // For cloud metadata, require specific keys
                                 if payload.contains("169.254") || payload.contains("metadata.google") {
                                     findings.push(Finding {
@@ -93,6 +98,14 @@ impl Scanner for SsrfScanner {
                                         extra: None,
                                     });
                                     break;
+                                }
+                                // Confirm with a benign value — sig must NOT appear
+                                let confirm_url = replace_param(url, param_name, "https://huss-safe-test.invalid");
+                                let confirm_has_sig = if let Ok(cr) = client.get(&confirm_url).await {
+                                    if let Ok(cb) = cr.text().await { cb.contains(sig) } else { false }
+                                } else { false };
+                                if confirm_has_sig {
+                                    continue;
                                 }
                                 // For localhost/127.0.0.1, check response differs significantly
                                 let size_diff = (body.len() as i64 - baseline.len() as i64).abs();
@@ -122,6 +135,23 @@ impl Scanner for SsrfScanner {
 
         Ok(findings)
     }
+}
+
+fn is_signature_only_reflected(body: &str, sig: &str, payload: &str) -> bool {
+    for (idx, _) in body.match_indices(sig) {
+        let start = idx.saturating_sub(200);
+        let end = (idx + sig.len() + 200).min(body.len());
+        let context = &body[start..end];
+        let has_payload_nearby = context.contains(payload)
+            || context.contains(&urlencoding::encode(payload).to_string())
+            || context.contains("%2F%2F127.0.0.1")
+            || context.contains("%2F%2Flocalhost")
+            || context.contains("http%3A");
+        if !has_payload_nearby {
+            return false;
+        }
+    }
+    true
 }
 
 fn replace_param(url: &str, param: &str, value: &str) -> String {
