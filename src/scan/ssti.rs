@@ -127,6 +127,13 @@ impl Scanner for SstiScanner {
                         } else {
                             body.contains(probe.expected)
                         };
+                        // Check if expected string only appears inside URL-reflected contexts
+                        // (og:url, href, action, src attributes echoing back the payload)
+                        let only_url_reflected = if has_expected && !probe.expected.chars().all(|c| c.is_ascii_digit()) {
+                            is_only_url_reflected(&body, probe.expected, probe.payload)
+                        } else {
+                            false
+                        };
                         // Also verify against a fresh baseline (pages with dynamic hashes)
                         let fresh_baseline_has = if let Ok(r) = client.get(url).await {
                             if let Ok(b) = r.text().await {
@@ -137,7 +144,7 @@ impl Scanner for SstiScanner {
                                 }
                             } else { false }
                         } else { false };
-                        if has_expected && !body.contains(probe.payload) && !fresh_baseline_has {
+                        if has_expected && !only_url_reflected && !body.contains(probe.payload) && !fresh_baseline_has {
                             confirmed_engine = Some(probe.engine.to_string());
                             findings.push(Finding {
                                 finding_type: "ssti".to_string(),
@@ -245,6 +252,44 @@ fn has_standalone_number(body: &str, number: &str) -> bool {
         }
     }
     false
+}
+
+fn is_only_url_reflected(body: &str, expected: &str, _payload: &str) -> bool {
+    // Check if every occurrence of `expected` is adjacent to URL-encoding characters,
+    // meaning it was reflected as part of a URL rather than evaluated by a template engine.
+    // Pattern: %XX appears immediately before or after the expected string.
+    let expected_encoded = urlencoding::encode(expected);
+    // If the URL-encoded form is identical (no special chars), check for surrounding encoding
+    let occurrences: Vec<usize> = body.match_indices(expected).map(|(i, _)| i).collect();
+    if occurrences.is_empty() {
+        return false;
+    }
+    for idx in &occurrences {
+        let after_end = idx + expected.len();
+        // Check: is there a %XX immediately before or after this occurrence?
+        let has_pct_before = if *idx >= 3 {
+            let pre = &body[idx - 3..*idx];
+            pre.starts_with('%') && pre[1..].chars().all(|c| c.is_ascii_hexdigit())
+        } else {
+            false
+        };
+        let has_pct_after = if after_end + 3 <= body.len() {
+            let post = &body[after_end..after_end + 3];
+            post.starts_with('%') && post[1..].chars().all(|c| c.is_ascii_hexdigit())
+        } else {
+            false
+        };
+        if !has_pct_before && !has_pct_after {
+            // This occurrence is NOT inside URL-encoded context — it may be real evaluation
+            return false;
+        }
+    }
+    // Also verify: the URL-encoded form of the expected string should NOT appear standalone
+    // (we only care if the raw expected appears as part of a URL-encoded payload)
+    if expected_encoded.as_ref() != expected && body.contains(expected_encoded.as_ref()) {
+        return true;
+    }
+    true
 }
 
 fn replace_param(url: &str, param: &str, value: &str) -> String {

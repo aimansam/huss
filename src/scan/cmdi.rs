@@ -171,9 +171,9 @@ impl Scanner for CmdInjectionScanner {
                                         continue;
                                     }
                                 }
-                                // For uid= sigs, require the full format uid=N(name)
-                                if sig.contains("uid=") {
-                                    let re = Regex::new(r"uid=\d+\(\w+\)\s+gid=\d+").unwrap();
+                                // For id command sigs, require the full uid=N(name) gid=N format
+                                if *sig == "uid=" || *sig == "gid=" || *sig == "groups=" {
+                                    let re = Regex::new(r"uid=\d+\(\w+\)\s+gid=\d+\(\w+\)").unwrap();
                                     if !re.is_match(&body) {
                                         continue;
                                     }

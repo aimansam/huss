@@ -34,7 +34,7 @@ impl SecretsScanner {
 
             // Stripe
             ("Stripe Secret Key", r"sk_live_[0-9a-zA-Z]{24,}", true),
-            ("Stripe Publishable Key", r"pk_live_[0-9a-zA-Z]{24,}", true),
+            ("Stripe Publishable Key", r"pk_live_[0-9a-zA-Z]{24,}", false),
 
             // Slack
             ("Slack Token", r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*", true),
@@ -206,5 +206,43 @@ fn is_false_positive(value: &str) -> bool {
         return true;
     }
 
+    if is_public_jwt(value) {
+        return true;
+    }
+
+    false
+}
+
+fn is_public_jwt(value: &str) -> bool {
+    if !value.starts_with("eyJ") {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let payload = match URL_SAFE_NO_PAD.decode(parts[1]) {
+        Ok(b) => String::from_utf8_lossy(&b).to_string(),
+        Err(_) => return false,
+    };
+    let p = payload.to_lowercase();
+    let public_issuers = [
+        "analytics", "ux_analytics", "telemetry", "tracking",
+        "segment", "gtm", "google_analytics", "hotjar",
+        "mixpanel", "amplitude", "heap", "fullstory",
+        "public", "cdn", "static", "assets",
+    ];
+    for issuer in public_issuers {
+        if p.contains(issuer) {
+            return true;
+        }
+    }
+    if p.contains("\"iss\"") && !p.contains("\"scope\"") && !p.contains("\"sub\":\"user") {
+        if p.contains("\"variants\"") || p.contains("\"page\"") || p.contains("\"locale\"") {
+            return true;
+        }
+    }
     false
 }
