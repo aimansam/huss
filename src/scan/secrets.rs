@@ -262,6 +262,19 @@ fn is_false_positive(value: &str) -> bool {
         return true;
     }
 
+    // Skip database URIs with template variables or placeholders
+    if lower.contains("${") || lower.contains("<your") || lower.contains("&lt;your")
+        || lower.contains("$pgsql") || lower.contains("$mysql")
+        || lower.contains("$mongo") || lower.contains("$redis")
+        || lower.contains("{password}") || lower.contains("{user}")
+        || lower.contains("$password") || lower.contains("$user")
+        || lower.contains("&lt;password") || lower.contains("&lt;user")
+        || lower.contains("%24%7b") || lower.contains("<admin_password")
+        || lower.contains("&lt;admin")
+    {
+        return true;
+    }
+
     false
 }
 

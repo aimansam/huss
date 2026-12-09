@@ -546,21 +546,35 @@ async fn test_openid_config(client: &HttpClient, ep: &AuthEndpoint) -> Vec<Findi
             if body_lower.contains("authorization_endpoint") && body_lower.contains("token_endpoint") {
                 // Check if registration endpoint is open (dynamic client registration)
                 if body_lower.contains("registration_endpoint") {
-                    findings.push(Finding {
-                        finding_type: "oauth-dynamic-registration".to_string(),
-                        severity: Severity::High,
-                        url: ep.url.clone(),
-                        method: Some("GET".to_string()),
-                        parameter: None,
-                        payload: None,
-                        evidence: Some(
-                            "OpenID config exposes registration_endpoint — attacker can register \
-                             malicious OAuth client with arbitrary redirect_uri → ATO"
-                                .to_string(),
-                        ),
-                        status_code: Some(status),
-                        extra: None,
-                    });
+                    let reg_re = Regex::new(r#""registration_endpoint"\s*:\s*"([^"]+)""#).unwrap();
+                    if let Some(reg_cap) = reg_re.captures(&body) {
+                        let reg_url = &reg_cap[1];
+                        // Confirm: actually POST to the registration endpoint
+                        let reg_body = r#"{"redirect_uris":["https://huss-test.invalid/callback"],"client_name":"huss-test"}"#;
+                        let registered = if let Ok(reg_resp) = client.post(reg_url, reg_body, "application/json").await {
+                            let rs = reg_resp.status().as_u16();
+                            if let Ok(rb) = reg_resp.text().await {
+                                (rs == 200 || rs == 201) && rb.contains("client_id")
+                            } else { false }
+                        } else { false };
+                        if registered {
+                            findings.push(Finding {
+                                finding_type: "oauth-dynamic-registration".to_string(),
+                                severity: Severity::High,
+                                url: ep.url.clone(),
+                                method: Some("POST".to_string()),
+                                parameter: None,
+                                payload: Some(reg_url.to_string()),
+                                evidence: Some(
+                                    "OpenID registration_endpoint accepts client registration with \
+                                     arbitrary redirect_uri → attacker can create malicious OAuth client → ATO"
+                                        .to_string(),
+                                ),
+                                status_code: Some(status),
+                                extra: None,
+                            });
+                        }
+                    }
                 }
 
                 // Extract and test the authorization endpoint
