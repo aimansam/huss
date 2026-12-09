@@ -643,10 +643,16 @@ async fn test_password_reset_poisoning(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
 
-    // First check the endpoint exists (GET to see the form)
+    // First check the endpoint exists and shows a real password reset form
     let exists = if let Ok(resp) = client.get(&ep.url).await {
         let status = resp.status().as_u16();
-        status == 200 || status == 405 || status == 302
+        if status == 200 {
+            let body = resp.text().await.unwrap_or_default().to_lowercase();
+            body.contains("password") || body.contains("reset") || body.contains("forgot")
+                || body.contains("email")
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -663,14 +669,10 @@ async fn test_password_reset_poisoning(
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
 
-        // If the response contains the evil host in a link/action context
-        if body.contains(evil_host) && status != 404 && status != 400 {
+        // Skip redirects — generic host reflection, not password reset
+        if body.contains(evil_host) && status == 200 {
             let body_lower = body.to_lowercase();
-            // Must be in a link or action — not just error message
-            if body_lower.contains("href=") || body_lower.contains("action=")
-                || body_lower.contains("http://evil.huss.test")
-                || body_lower.contains("https://evil.huss.test")
-            {
+            if body_lower.contains("href=") || body_lower.contains("action=") {
                 findings.push(Finding {
                     finding_type: "password-reset-poisoning".to_string(),
                     severity: Severity::Critical,
@@ -695,12 +697,9 @@ async fn test_password_reset_poisoning(
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
 
-        if body.contains(evil_host) && status != 404 && status != 400 {
+        if body.contains(evil_host) && status == 200 {
             let body_lower = body.to_lowercase();
-            if body_lower.contains("href=") || body_lower.contains("action=")
-                || body_lower.contains("http://evil.huss.test")
-                || body_lower.contains("https://evil.huss.test")
-            {
+            if body_lower.contains("href=") || body_lower.contains("action=") {
                 findings.push(Finding {
                     finding_type: "password-reset-poisoning".to_string(),
                     severity: Severity::Critical,
