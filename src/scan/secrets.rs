@@ -58,7 +58,7 @@ impl SecretsScanner {
             ("Generic API Key", r#"(?i)(?:api[_\-]?key|apikey|api_secret|api_token)\s*[=:]\s*['"]([a-zA-Z0-9\-_]{16,64})['"]"#, false),
             ("Generic Secret", r#"(?i)(?:secret|password|passwd|pwd|token|auth_token|access_token)\s*[=:]\s*['"]([a-zA-Z0-9\-_!@#$%^&*]{8,64})['"]"#, false),
             ("Bearer Token", r"(?i)bearer\s+[a-zA-Z0-9\-_.~+/]+=*", true),
-            ("Basic Auth", r"(?i)basic\s+[A-Za-z0-9+/=]{10,}", true),
+            ("Basic Auth", r"(?i)basic\s+[A-Za-z0-9+/]{10,}={0,2}\b", true),
             ("JWT Token", r"eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*", true),
 
             // Database
@@ -181,6 +181,19 @@ impl Scanner for SecretsScanner {
                         || ctx_lower.contains("__initial") || ctx_lower.contains("csrf")
                         || ctx_lower.contains("session") || ctx_lower.contains("config")
                     {
+                        continue;
+                    }
+                }
+
+                // Skip Basic Auth that's just English words (no digits or mixed case)
+                if pattern.name == "Basic Auth" {
+                    let has_digit = value.chars().any(|c| c.is_ascii_digit());
+                    let has_upper = value.chars().any(|c| c.is_ascii_uppercase());
+                    let has_plus_slash = value.contains('+') || value.contains('/');
+                    if !has_digit && !has_plus_slash {
+                        continue;
+                    }
+                    if !has_upper && !has_plus_slash {
                         continue;
                     }
                 }
