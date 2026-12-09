@@ -25,7 +25,7 @@ impl SecretsScanner {
 
             // Google
             ("Google API Key", r"AIza[0-9A-Za-z\-_]{35}", true),
-            ("Google OAuth ID", r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com", true),
+            ("Google OAuth ID", r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com", false),
             ("Firebase URL", r"https://[a-z0-9-]+\.firebaseio\.com", true),
 
             // GitHub
@@ -155,6 +155,31 @@ impl Scanner for SecretsScanner {
                     let ctx = &body[ctx_start..ctx_end];
                     if ctx.contains("X-Amz-Credential") || ctx.contains("x-amz-credential")
                         || ctx.contains("X-Amz-Signature") || ctx.contains("aws4_request")
+                    {
+                        continue;
+                    }
+                }
+
+                // Skip Bearer tokens in docs, examples, and client-side session contexts
+                if pattern.name == "Bearer Token" {
+                    let url_lower = url.to_lowercase();
+                    if url_lower.contains("/docs") || url_lower.contains("/developer")
+                        || url_lower.contains("/api-reference") || url_lower.contains("/reference")
+                        || url_lower.contains("developers.")
+                    {
+                        continue;
+                    }
+                    let pos = matched.start();
+                    let ctx_start = pos.saturating_sub(200);
+                    let ctx_end = (pos + value.len() + 200).min(body.len());
+                    let ctx_lower = body[ctx_start..ctx_end].to_lowercase();
+                    if ctx_lower.contains("example") || ctx_lower.contains("sample")
+                        || ctx_lower.contains("code-block") || ctx_lower.contains("<code")
+                        || ctx_lower.contains("authorization header")
+                        || ctx_lower.contains("curl ") || ctx_lower.contains("\"authorization\"")
+                        || ctx_lower.contains("<script") || ctx_lower.contains("window.")
+                        || ctx_lower.contains("__initial") || ctx_lower.contains("csrf")
+                        || ctx_lower.contains("session") || ctx_lower.contains("config")
                     {
                         continue;
                     }

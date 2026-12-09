@@ -279,8 +279,16 @@ fn is_only_url_reflected(body: &str, expected: &str, _payload: &str) -> bool {
         } else {
             false
         };
-        if !has_pct_before && !has_pct_after {
-            // This occurrence is NOT inside URL-encoded context — it may be real evaluation
+        // Also check for partially-decoded URL context: surrounding text
+        // still contains %XX sequences from the same payload reflection
+        let in_payload_context = {
+            let ctx_start = idx.saturating_sub(80);
+            let ctx_end = (after_end + 80).min(body.len());
+            let ctx = &body[ctx_start..ctx_end];
+            ctx.contains("%24%7B") || ctx.contains("%7D")
+                || ctx.contains("%24") || ctx.contains("%7B")
+        };
+        if !has_pct_before && !has_pct_after && !in_payload_context {
             return false;
         }
     }

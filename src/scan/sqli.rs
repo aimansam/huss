@@ -180,22 +180,36 @@ impl Scanner for SqliScanner {
                     && (true_vs_baseline / page_size) < 0.01
                     && (true_vs_false / page_size) > 0.05
                 {
-                    findings.push(Finding {
-                        finding_type: "sqli-boolean".to_string(),
-                        severity: Severity::High,
-                        url: url.to_string(),
-                        method: Some("GET".to_string()),
-                        parameter: Some(param_name.clone()),
-                        payload: Some("Boolean-based blind".to_string()),
-                        evidence: Some(format!(
-                            "Response diff: true={} bytes, false={} bytes, baseline={} bytes",
-                            true_body.len(),
-                            false_body.len(),
-                            baseline.len()
-                        )),
-                        status_code: Some(true_status),
-                        extra: None,
-                    });
+                    // Confirm with a second pair to rule out generic value-change behavior
+                    let confirm_true = replace_param(url, param_name, &format!("{original_value} OR 1=1"));
+                    let confirm_false = replace_param(url, param_name, &format!("{original_value} OR 1=2"));
+                    let confirmed = if let (Ok(ct_resp), Ok(cf_resp)) =
+                        (client.get(&confirm_true).await, client.get(&confirm_false).await)
+                    {
+                        let ct_body = ct_resp.text().await.unwrap_or_default();
+                        let cf_body = cf_resp.text().await.unwrap_or_default();
+                        let ct_vs_baseline = (ct_body.len() as i64 - baseline.len() as i64).abs() as f64;
+                        let ct_vs_cf = (ct_body.len() as i64 - cf_body.len() as i64).abs() as f64;
+                        (ct_vs_baseline / page_size) < 0.01 && (ct_vs_cf / page_size) > 0.05
+                    } else { false };
+                    if confirmed {
+                        findings.push(Finding {
+                            finding_type: "sqli-boolean".to_string(),
+                            severity: Severity::High,
+                            url: url.to_string(),
+                            method: Some("GET".to_string()),
+                            parameter: Some(param_name.clone()),
+                            payload: Some("Boolean-based blind".to_string()),
+                            evidence: Some(format!(
+                                "Response diff: true={} bytes, false={} bytes, baseline={} bytes",
+                                true_body.len(),
+                                false_body.len(),
+                                baseline.len()
+                            )),
+                            status_code: Some(true_status),
+                            extra: None,
+                        });
+                    }
                 }
             }
         }

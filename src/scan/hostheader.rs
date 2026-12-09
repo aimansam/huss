@@ -115,9 +115,11 @@ impl Scanner for HostHeaderScanner {
                 let body_len = body.len();
                 // Require: original was 401/403 AND bypass gives 200
                 // AND response body differs significantly (>20% size difference)
-                if status == 200 && (baseline_status == 403 || baseline_status == 401) {
-                    let size_diff = (body_len as i64 - baseline_len as i64).unsigned_abs() as usize;
-                    let min_len = baseline_len.max(body_len).max(1);
+                if status == 200 && (baseline_status == 403 || baseline_status == 401)
+                    && body_len > baseline_len
+                {
+                    let size_diff = body_len - baseline_len;
+                    let min_len = baseline_len.max(1);
                     if size_diff * 100 / min_len > 20 {
                         findings.push(Finding {
                             finding_type: "access-bypass".to_string(),
