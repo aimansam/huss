@@ -14,15 +14,15 @@ impl SsrfScanner {
 }
 
 const SSRF_PAYLOADS: &[(&str, &[&str])] = &[
-    ("http://127.0.0.1", &["root:", "localhost", "127.0.0.1"]),
-    ("http://localhost", &["root:", "localhost"]),
-    ("http://[::1]", &["root:", "localhost"]),
-    ("http://0.0.0.0", &["root:", "localhost"]),
-    ("http://127.0.0.1:80", &["root:", "localhost"]),
-    ("http://127.0.0.1:443", &["root:", "localhost"]),
+    ("http://127.0.0.1", &["root:x:", "localhost", "127.0.0.1"]),
+    ("http://localhost", &["root:x:", "localhost"]),
+    ("http://[::1]", &["root:x:", "localhost"]),
+    ("http://0.0.0.0", &["root:x:", "localhost"]),
+    ("http://127.0.0.1:80", &["root:x:", "localhost"]),
+    ("http://127.0.0.1:443", &["root:x:", "localhost"]),
     ("http://127.0.0.1:22", &["SSH", "OpenSSH"]),
-    ("http://169.254.169.254/latest/meta-data/", &["ami-id", "instance-id", "local-hostname"]),
-    ("http://metadata.google.internal/computeMetadata/v1/", &["attributes", "instance"]),
+    ("http://169.254.169.254/latest/meta-data/", &["ami-id", "instance-id", "local-hostname", "iam/"]),
+    ("http://metadata.google.internal/computeMetadata/v1/", &["computeMetadata", "project-id", "service-accounts"]),
 ];
 
 const SSRF_PARAM_NAMES: &[&str] = &[

@@ -216,10 +216,19 @@ fn is_in_html_context(body: &str, payload: &str) -> bool {
         let before_200 = &before[before.len().saturating_sub(200)..];
         let before_lower = before_200.to_lowercase();
 
-        // If inside a data-* attribute (not exploitable)
+        // If inside a non-executable attribute (data-*, value=, class=, etc.)
         let last_gt = before_lower.rfind('>').unwrap_or(0);
-        let in_data_attr = before_lower[last_gt..].contains("data-");
-        if in_data_attr && !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
+        let tag_region = &before_lower[last_gt..];
+        let in_safe_attr = tag_region.contains("data-")
+            || tag_region.contains("value=")
+            || tag_region.contains("class=")
+            || tag_region.contains("placeholder=")
+            || tag_region.contains("title=")
+            || tag_region.contains("alt=")
+            || tag_region.contains("name=")
+            || tag_region.contains("id=")
+            || tag_region.contains("content=");
+        if in_safe_attr && !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
             continue;
         }
 

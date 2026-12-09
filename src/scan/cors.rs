@@ -4,6 +4,15 @@ use crate::client::HttpClient;
 use crate::output::{Finding, Severity};
 use super::Scanner;
 
+fn extract_root_domain(host: &str) -> String {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 {
+        parts[parts.len() - 2..].join(".")
+    } else {
+        host.to_string()
+    }
+}
+
 pub struct CorsScanner;
 
 impl CorsScanner {
@@ -21,17 +30,23 @@ impl Scanner for CorsScanner {
     async fn scan(&self, client: &HttpClient, url: &str) -> Result<Vec<Finding>> {
         let mut findings = Vec::new();
 
+        let parsed = url::Url::parse(url)?;
+        let target_host = parsed.host_str().unwrap_or("");
+        let target_domain = extract_root_domain(target_host);
+
         let origins = [
-            "https://evil.com",
-            "null",
-            "https://evil.target.com",
+            "https://evil.com".to_string(),
+            format!("https://evil.{target_domain}"),
         ];
 
-        for origin in origins {
-            let headers = vec![("Origin".to_string(), origin.to_string())];
+        for origin in &origins {
+            let headers = vec![("Origin".to_string(), origin.clone())];
 
             if let Ok(resp) = client.get_with_headers(url, &headers).await {
                 let status = resp.status().as_u16();
+                if status >= 300 {
+                    continue;
+                }
                 let resp_headers = resp.headers().clone();
 
                 let acao = resp_headers
@@ -44,34 +59,33 @@ impl Scanner for CorsScanner {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
 
-                if acao == origin || acao == "*" {
-                    let severity = if acac.eq_ignore_ascii_case("true") {
-                        Severity::High
-                    } else if acao == "*" {
-                        Severity::Medium
-                    } else {
-                        Severity::Medium
-                    };
-
-                    let evidence = if acac.eq_ignore_ascii_case("true") {
-                        format!("ACAO: {acao}, ACAC: true (credentials exposed)")
-                    } else {
-                        format!("ACAO: {acao}")
-                    };
-
-                    findings.push(Finding {
-                        finding_type: "cors-misconfiguration".to_string(),
-                        severity,
-                        url: url.to_string(),
-                        method: Some("GET".to_string()),
-                        parameter: None,
-                        payload: Some(format!("Origin: {origin}")),
-                        evidence: Some(evidence),
-                        status_code: Some(status),
-                        extra: None,
-                    });
-                    break;
+                // ACAO: * never sends credentials per spec — skip
+                if acao == "*" {
+                    continue;
                 }
+
+                // Only report if attacker origin is reflected
+                if acao != origin.as_str() {
+                    continue;
+                }
+
+                // Without credentials, CORS reflection is low impact
+                if !acac.eq_ignore_ascii_case("true") {
+                    continue;
+                }
+
+                findings.push(Finding {
+                    finding_type: "cors-misconfiguration".to_string(),
+                    severity: Severity::High,
+                    url: url.to_string(),
+                    method: Some("GET".to_string()),
+                    parameter: None,
+                    payload: Some(format!("Origin: {origin}")),
+                    evidence: Some(format!("ACAO: {acao}, ACAC: true (credentials exposed)")),
+                    status_code: Some(status),
+                    extra: None,
+                });
+                break;
             }
         }
 
