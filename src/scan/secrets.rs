@@ -304,6 +304,7 @@ fn is_public_jwt(value: &str) -> bool {
         "mixpanel", "amplitude", "heap", "fullstory",
         "public", "cdn", "static", "assets",
         "otel", "metrics", "consent", "onetrust", "cookie",
+        "netlify", "deploy_id", "site_id", "vercel", "heroku",
     ];
     for issuer in public_issuers {
         if p.contains(issuer) {
