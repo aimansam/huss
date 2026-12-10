@@ -13,6 +13,7 @@ mod prototype;
 mod secrets;
 mod auth;
 mod exposure;
+mod jsanalyze;
 
 pub use xss::XssScanner;
 pub use sqli::SqliScanner;
@@ -29,6 +30,7 @@ pub use prototype::PrototypePollutionScanner;
 pub use secrets::SecretsScanner;
 pub use auth::AuthScanner;
 pub use exposure::ExposureScanner;
+pub use jsanalyze::JsAnalyzeScanner;
 
 use std::sync::Arc;
 
@@ -67,6 +69,7 @@ impl ScanEngine {
             Box::new(HeaderScanner::new()),
             Box::new(AuthScanner::new()),
             Box::new(ExposureScanner::new()),
+            Box::new(JsAnalyzeScanner::new()),
         ];
 
         for scanner in scanners {
