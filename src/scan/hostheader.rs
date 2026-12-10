@@ -47,21 +47,59 @@ impl Scanner for HostHeaderScanner {
                 }
             }
 
-            // Check if evil host in redirect location
+            // Check if evil host in redirect location — only exploitable via cache poisoning
             if let Some(loc) = resp_headers.get("location") {
                 if let Ok(v) = loc.to_str() {
                     if v.contains(evil) {
-                        findings.push(Finding {
-                            finding_type: "host-header-redirect".to_string(),
-                            severity: Severity::High,
-                            url: url.to_string(),
-                            method: Some("GET".to_string()),
-                            parameter: Some("Host".to_string()),
-                            payload: Some(evil.to_string()),
-                            evidence: Some(format!("Redirects to attacker host: {v}")),
-                            status_code: Some(status),
-                            extra: None,
-                        });
+                        let v_lower = v.to_lowercase();
+                        let body_lower = body.to_lowercase();
+                        let is_waf = status >= 400
+                            || body_lower.contains("incapsula")
+                            || body_lower.contains("_incapsula_resource")
+                            || body_lower.contains("cf-browser-verification")
+                            || body_lower.contains("ddos-guard")
+                            || body_lower.contains("access denied")
+                            || body_lower.contains("waf_block")
+                            || v_lower.contains("incapsula")
+                            || v_lower.contains("captcha")
+                            || v_lower.contains("challenge")
+                            || v_lower.contains("block");
+
+                        let has_cdn = resp_headers.get("x-iinfo").is_some()
+                            || resp_headers.get("x-cdn").is_some()
+                            || resp_headers.iter().any(|(k, val)| {
+                                let ks = k.as_str().to_lowercase();
+                                let vs = val.to_str().unwrap_or("").to_lowercase();
+                                ks.contains("incap") || vs.contains("incapsula")
+                                    || ks == "cf-ray" || ks == "cf-cache-status"
+                            });
+
+                        if !is_waf && !has_cdn {
+                            // Verify cache poisoning: normal request should also get evil redirect
+                            let mut is_cached = false;
+                            if let Ok(verify) = client.get(url).await {
+                                if let Some(vloc) = verify.headers().get("location") {
+                                    if let Ok(vv) = vloc.to_str() {
+                                        if vv.contains(evil) {
+                                            is_cached = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if is_cached {
+                                findings.push(Finding {
+                                    finding_type: "host-header-cache-poison".to_string(),
+                                    severity: Severity::High,
+                                    url: url.to_string(),
+                                    method: Some("GET".to_string()),
+                                    parameter: Some("Host".to_string()),
+                                    payload: Some(evil.to_string()),
+                                    evidence: Some(format!("Cache poisoned redirect to attacker host: {v}")),
+                                    status_code: Some(status),
+                                    extra: None,
+                                });
+                            }
+                        }
                     }
                 }
             }
