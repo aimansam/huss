@@ -71,7 +71,7 @@ impl SecretsScanner {
             ("SendGrid API Key", r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}", true),
 
             // Telegram
-            ("Telegram Bot Token", r"[0-9]{5,10}:[A-Za-z0-9_-]{35}", true),
+            ("Telegram Bot Token", r"[0-9]{8,10}:[A-Za-z0-9_]{35}", true),
 
             // Discord
             ("Discord Bot Token", r"[MN][A-Za-z\d]{23,}\.[\w-]{6}\.[\w-]{27}", true),
