@@ -198,18 +198,10 @@ impl Scanner for SecretsScanner {
                     }
                 }
 
-                // Skip Google Maps/client-side API keys
+                // Skip Google browser API keys (AIza*) — these are designed to be
+                // client-side and referrer-restricted, not secret
                 if value.starts_with("AIza") {
-                    let pos = matched.start();
-                    let ctx_start = pos.saturating_sub(100);
-                    let ctx = &body[ctx_start..pos];
-                    let ctx_lower = ctx.to_lowercase();
-                    if ctx_lower.contains("maps_api_key") || ctx_lower.contains("maps-api-key")
-                        || ctx_lower.contains("google_maps") || ctx_lower.contains("googlemaps")
-                        || ctx_lower.contains("maps.googleapis")
-                    {
-                        continue;
-                    }
+                    continue;
                 }
 
                 let redacted = redact(value);
