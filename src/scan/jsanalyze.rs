@@ -396,6 +396,9 @@ fn is_secret_fp(name: &str, matched: &str, context: &str) -> bool {
                 if p.contains("onetrust") || p.contains("consenttype")
                     || p.contains("otjwtversion") || p.contains("cookie")
                     || p.contains("consent") || p.contains("processid")
+                    || p.contains("otel") || p.contains("telemetry")
+                    || p.contains("metrics") || p.contains("analytics")
+                    || p.contains("tracking")
                 {
                     return true;
                 }
