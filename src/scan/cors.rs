@@ -34,9 +34,10 @@ impl Scanner for CorsScanner {
         let target_host = parsed.host_str().unwrap_or("");
         let target_domain = extract_root_domain(target_host);
 
+        // Only test fully external origin — subdomain-scoped CORS (evil.target.com)
+        // requires subdomain takeover to exploit, which is not direct impact
         let origins = [
             "https://evil.com".to_string(),
-            format!("https://evil.{target_domain}"),
         ];
 
         for origin in &origins {

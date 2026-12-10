@@ -317,10 +317,26 @@ impl Scanner for ExposureScanner {
                     continue;
                 }
             } else {
-                // Require at least one signature match
-                let body_text = &body;
-                let matched = check.signatures.iter().any(|sig| body_text.contains(sig));
+                // Strip URL-reflected content: WAF/error pages often reflect the requested path
+                // back in their response, causing the scanner to match its own path signatures.
+                let path_encoded = urlencoding::encode(check.path).to_string();
+                let cleaned = body
+                    .replace(check.path, "")
+                    .replace(&path_encoded, "")
+                    .replace(&check.path.replace("/", "%2F"), "");
+
+                let matched = check.signatures.iter().any(|sig| cleaned.contains(sig));
                 if !matched {
+                    continue;
+                }
+
+                // Skip WAF/block pages
+                if is_waf_page(&body) {
+                    continue;
+                }
+
+                // Skip if body is too similar to baseline 404 (soft-404 that happens to match)
+                if is_soft_404(&body, baseline_len) {
                     continue;
                 }
             }
@@ -374,6 +390,19 @@ fn rand_path() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{:x}", t % 0xFFFFFF)
+}
+
+fn is_waf_page(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("waf_block")
+        || lower.contains("captcha-delivery")
+        || lower.contains("cf-browser-verification")
+        || lower.contains("ddos-guard")
+        || lower.contains("access denied")
+        || lower.contains("web application firewall")
+        || lower.contains("security verification")
+        || lower.contains("punish/block")
+        || (lower.contains("\"action\"") && lower.contains("\"block\""))
 }
 
 fn is_soft_404(body: &str, baseline_len: usize) -> bool {
