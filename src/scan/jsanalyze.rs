@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
+use base64::{engine::general_purpose, Engine as _};
 use regex::Regex;
 use url::Url;
 
@@ -378,14 +379,27 @@ fn find_secrets(page_url: &str, js_url: &str, content: &str) -> Vec<Finding> {
 }
 
 fn is_secret_fp(name: &str, matched: &str, context: &str) -> bool {
-    // JWT: skip if it's an example/test token
+    // JWT: skip non-secret tokens
     if name == "JWT Token" {
         if matched.contains("example") || matched.contains("test") {
             return true;
         }
-        // Very short JWTs are likely not real
         if matched.len() < 50 {
             return true;
+        }
+        // Decode payload and skip config/consent tokens (OneTrust, etc.)
+        let parts: Vec<&str> = matched.split('.').collect();
+        if parts.len() >= 2 {
+            let payload = parts[1].replace('-', "+").replace('_', "/");
+            if let Ok(decoded) = base64_decode_loose(&payload) {
+                let p = decoded.to_lowercase();
+                if p.contains("onetrust") || p.contains("consenttype")
+                    || p.contains("otjwtversion") || p.contains("cookie")
+                    || p.contains("consent") || p.contains("processid")
+                {
+                    return true;
+                }
+            }
         }
     }
 
@@ -539,4 +553,16 @@ fn analyze_js_content(page_url: &str, content: &str, source: &str, findings: &mu
             });
         }
     }
+}
+
+fn base64_decode_loose(input: &str) -> Result<String, ()> {
+    let padded = match input.len() % 4 {
+        2 => format!("{input}=="),
+        3 => format!("{input}="),
+        _ => input.to_string(),
+    };
+    general_purpose::STANDARD
+        .decode(&padded)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .map_err(|_| ())
 }
