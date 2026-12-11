@@ -503,10 +503,16 @@ async fn main() -> Result<()> {
                         Ok(s) if !s.is_empty() => s,
                         _ => { writer.info(&format!("  {handle}: no URL scopes, skipping")); continue; }
                     };
-                    if let Err(e) = run_bounty_pipeline(
-                        &client, &writer, &scopes, cli.threads, depth, false,
-                    ).await {
-                        writer.info(&format!("  {handle}: error: {e}"));
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(600),
+                        run_bounty_pipeline(
+                            &client, &writer, &scopes, cli.threads, depth, false,
+                        ),
+                    ).await;
+                    match result {
+                        Ok(Ok(())) => {},
+                        Ok(Err(e)) => writer.info(&format!("  {handle}: error: {e}")),
+                        Err(_) => writer.info(&format!("  {handle}: timed out after 10m, moving on")),
                     }
                 }
                 writer.success("Deep scan complete");

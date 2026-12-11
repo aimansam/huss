@@ -27,9 +27,9 @@ const SSRF_PAYLOADS: &[(&str, &[&str])] = &[
 
 const SSRF_PARAM_NAMES: &[&str] = &[
     "url", "uri", "path", "dest", "redirect", "target", "proxy",
-    "domain", "site", "html", "val", "page", "feed", "host",
+    "domain", "site", "html", "val", "feed", "host",
     "to", "out", "view", "dir", "show", "navigation", "open",
-    "file", "document", "folder", "pg", "php_path", "doc", "img",
+    "file", "document", "folder", "php_path", "doc", "img",
     "filename", "rurl", "return", "next", "data", "reference", "src",
 ];
 
@@ -138,30 +138,50 @@ impl Scanner for SsrfScanner {
 }
 
 fn is_signature_only_reflected(body: &str, sig: &str, payload: &str) -> bool {
+    let payload_encoded = urlencoding::encode(payload).to_string();
+    let payload_json = payload.replace('/', "\\/");
     for (idx, _) in body.match_indices(sig) {
-        let start = idx.saturating_sub(200);
-        let end = (idx + sig.len() + 200).min(body.len());
+        let start = idx.saturating_sub(300);
+        let end = (idx + sig.len() + 300).min(body.len());
         let context = &body[start..end];
+        // Check if the payload URL (or encoded form) appears nearby
         let has_payload_nearby = context.contains(payload)
-            || context.contains(&urlencoding::encode(payload).to_string())
+            || context.contains(&payload_encoded)
+            || context.contains(&payload_json)
             || context.contains("%2F%2F127.0.0.1")
             || context.contains("%2F%2Flocalhost")
             || context.contains("http%3A")
+            || context.contains("http:\\/\\/")
             || context.contains("%252F%252F127.0.0.1")
             || context.contains("%252F%252Flocalhost")
             || context.contains("http%253A");
-        // Check if sig appears inside an HTML attribute (value=, href=, src=)
+        if has_payload_nearby {
+            continue;
+        }
+        // Check if sig appears inside an HTML attribute
         let before = &body[start..idx];
         let before_lower = before.to_lowercase();
-        let in_attr = (before_lower.rfind("value=").is_some()
-            && before_lower.rfind("value=") > before_lower.rfind('>'))
-            || (before_lower.rfind("href=").is_some()
-            && before_lower.rfind("href=") > before_lower.rfind('>'))
-            || (before_lower.rfind("src=").is_some()
-            && before_lower.rfind("src=") > before_lower.rfind('>'));
-        if !has_payload_nearby && !in_attr {
-            return false;
+        let in_attr_tag = ["value=", "href=", "src=", "action=", "content="];
+        let in_attr = in_attr_tag.iter().any(|attr| {
+            if let Some(pos) = before_lower.rfind(attr) {
+                before_lower.rfind('>').map(|gt| pos > gt).unwrap_or(true)
+            } else {
+                false
+            }
+        });
+        if in_attr {
+            continue;
         }
+        // Check if sig is inside a JSON string (preceded by a quote + key)
+        let in_json = before.contains("\"currentQuery\"")
+            || before.contains("\"currentPath\"")
+            || before.contains("\"page\":")
+            || (before.rfind('"').is_some() && context.contains("\":"));
+        if in_json {
+            continue;
+        }
+        // This occurrence is not reflected — real SSRF evidence
+        return false;
     }
     true
 }
