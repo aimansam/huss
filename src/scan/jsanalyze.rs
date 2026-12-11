@@ -315,7 +315,9 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
 }
 
 fn is_known_library(content: &str) -> bool {
-    let first_500 = &content[..content.len().min(500)];
+    let mut end = content.len().min(500);
+    while end > 0 && !content.is_char_boundary(end) { end -= 1; }
+    let first_500 = &content[..end];
     let lower = first_500.to_lowercase();
     lower.contains("react") && lower.contains("facebook")
         || lower.contains("jquery")
@@ -355,7 +357,9 @@ fn find_secrets(page_url: &str, js_url: &str, content: &str) -> Vec<Finding> {
             }
 
             let truncated = if matched.len() > 40 {
-                format!("{}...{}", &matched[..20], &matched[matched.len()-10..])
+                let head: String = matched.chars().take(20).collect();
+                let tail: String = matched.chars().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect();
+                format!("{head}...{tail}")
             } else {
                 matched.to_string()
             };

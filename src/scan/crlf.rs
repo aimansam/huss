@@ -99,10 +99,13 @@ async fn check_crlf(
         });
     }
 
-    // Check for Set-Cookie injection
+    // Check for Set-Cookie injection — must be a standalone cookie header
+    // starting with "huss=injected", not our payload reflected inside
+    // another cookie's value (e.g. AK_COOKIE_REQ=...huss=injected)
     for val in headers.get_all("set-cookie") {
         if let Ok(v) = val.to_str() {
-            if v.contains("huss=injected") {
+            let trimmed = v.trim();
+            if trimmed.starts_with("huss=injected") {
                 return Some(Finding {
                     finding_type: "crlf-cookie-injection".to_string(),
                     severity: Severity::High,
