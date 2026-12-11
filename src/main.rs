@@ -501,7 +501,19 @@ async fn main() -> Result<()> {
             }
             writer.success(&format!("Got {} scope URLs", scopes.len()));
 
-            // Extract unique root domains for subdomain enumeration
+            // Shared hosting domains: don't enumerate subdomains for these
+            let skip_enum: &[&str] = &[
+                "amazonaws.com", "cloudfront.net", "azurewebsites.net",
+                "cloudapp.net", "azure-api.net", "blob.core.windows.net",
+                "herokuapp.com", "netlify.app", "netlify.com", "vercel.app",
+                "firebaseapp.com", "web.app", "appspot.com", "run.app",
+                "cloudfunctions.net", "github.io", "gitlab.io", "bitbucket.io",
+                "shopify.com", "myshopify.com", "squarespace.com",
+                "wpengine.com", "pantheonsite.io", "fly.dev",
+                "fastly.net", "edgekey.net", "akamaized.net",
+                "s3.amazonaws.com", "elasticbeanstalk.com",
+            ];
+
             let mut domains = Vec::new();
             let mut direct_urls = Vec::new();
             for scope in &scopes {
@@ -509,13 +521,15 @@ async fn main() -> Result<()> {
                     if let Some(host) = parsed.host_str() {
                         direct_urls.push(scope.url.clone());
                         let host = host.to_string();
-                        // Extract root domain (last 2 parts) for subdomain enum
                         let parts: Vec<&str> = host.split('.').collect();
                         let root = if parts.len() >= 2 {
                             format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
                         } else {
                             host.clone()
                         };
+                        if skip_enum.iter().any(|s| root == *s || host.ends_with(s)) {
+                            continue;
+                        }
                         if !domains.contains(&root) {
                             domains.push(root);
                         }

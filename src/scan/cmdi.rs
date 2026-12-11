@@ -216,16 +216,28 @@ impl Scanner for CmdInjectionScanner {
 
             // Time-based blind detection
             for probe in CMD_PROBES.iter().filter(|p| p.blind) {
+                // Control: measure normal request time first
+                let control_url = replace_param(url, param_name, "husstest");
+                let ctrl_start = std::time::Instant::now();
+                let _ = client.get(&control_url).await;
+                let ctrl_time = ctrl_start.elapsed();
+
                 let test_url = replace_param(url, param_name, probe.payload);
                 let start = std::time::Instant::now();
                 if let Ok(_resp) = client.get(&test_url).await {
                     let elapsed = start.elapsed();
-                    if elapsed.as_secs() >= 4 {
-                        // Confirm with a second request
+                    // Must be 4s+ AND at least 3s slower than control
+                    if elapsed.as_secs() >= 4 && elapsed.as_secs_f64() - ctrl_time.as_secs_f64() > 3.0 {
+                        // Confirm: control again, then payload again
+                        let ctrl2_start = std::time::Instant::now();
+                        let _ = client.get(&control_url).await;
+                        let ctrl2_time = ctrl2_start.elapsed();
+
                         let start2 = std::time::Instant::now();
                         let _ = client.get(&test_url).await;
                         let elapsed2 = start2.elapsed();
-                        if elapsed2.as_secs() >= 4 {
+
+                        if elapsed2.as_secs() >= 4 && elapsed2.as_secs_f64() - ctrl2_time.as_secs_f64() > 3.0 {
                             findings.push(Finding {
                                 finding_type: "command-injection-blind".to_string(),
                                 severity: Severity::Critical,
@@ -234,9 +246,11 @@ impl Scanner for CmdInjectionScanner {
                                 parameter: Some(param_name.clone()),
                                 payload: Some(probe.payload.to_string()),
                                 evidence: Some(format!(
-                                    "Time-based: {:.1}s / {:.1}s delay",
+                                    "Time-based: {:.1}s vs control {:.1}s (x2: {:.1}s vs {:.1}s)",
                                     elapsed.as_secs_f64(),
-                                    elapsed2.as_secs_f64()
+                                    ctrl_time.as_secs_f64(),
+                                    elapsed2.as_secs_f64(),
+                                    ctrl2_time.as_secs_f64(),
                                 )),
                                 status_code: None,
                                 extra: None,

@@ -98,16 +98,25 @@ impl Scanner for SqliScanner {
             // Error-based detection
             for (payload, is_time_based) in SQLI_PAYLOADS {
                 if *is_time_based {
-                    // Time-based blind
+                    // Time-based blind — compare against control request
+                    let control_url = replace_param(url, param_name, "husstest");
+                    let ctrl_start = std::time::Instant::now();
+                    let _ = client.get(&control_url).await;
+                    let ctrl_time = ctrl_start.elapsed();
+
                     let test_url = replace_param(url, param_name, payload);
                     let start = std::time::Instant::now();
                     if let Ok(_resp) = client.get(&test_url).await {
                         let elapsed = start.elapsed();
-                        if elapsed.as_secs() >= 4 {
+                        if elapsed.as_secs() >= 4 && elapsed.as_secs_f64() - ctrl_time.as_secs_f64() > 3.0 {
+                            let ctrl2_start = std::time::Instant::now();
+                            let _ = client.get(&control_url).await;
+                            let ctrl2_time = ctrl2_start.elapsed();
+
                             let start2 = std::time::Instant::now();
                             let _ = client.get(&test_url).await;
                             let elapsed2 = start2.elapsed();
-                            if elapsed2.as_secs() >= 4 {
+                            if elapsed2.as_secs() >= 4 && elapsed2.as_secs_f64() - ctrl2_time.as_secs_f64() > 3.0 {
                                 findings.push(Finding {
                                     finding_type: "sqli-blind".to_string(),
                                     severity: Severity::High,
@@ -116,8 +125,9 @@ impl Scanner for SqliScanner {
                                     parameter: Some(param_name.clone()),
                                     payload: Some(payload.to_string()),
                                     evidence: Some(format!(
-                                        "Time-based: {:.1}s / {:.1}s delay",
-                                        elapsed.as_secs_f64(), elapsed2.as_secs_f64()
+                                        "Time-based: {:.1}s vs control {:.1}s (x2: {:.1}s vs {:.1}s)",
+                                        elapsed.as_secs_f64(), ctrl_time.as_secs_f64(),
+                                        elapsed2.as_secs_f64(), ctrl2_time.as_secs_f64(),
                                     )),
                                     status_code: None,
                                     extra: None,
