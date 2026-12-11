@@ -550,11 +550,17 @@ async fn test_openid_config(client: &HttpClient, ep: &AuthEndpoint) -> Vec<Findi
                     if let Some(reg_cap) = reg_re.captures(&body) {
                         let reg_url = &reg_cap[1];
                         // Confirm: actually POST to the registration endpoint
-                        let reg_body = r#"{"redirect_uris":["https://huss-test.invalid/callback"],"client_name":"huss-test"}"#;
-                        let registered = if let Ok(reg_resp) = client.post(reg_url, reg_body, "application/json").await {
+                        let test_redirect = "https://huss-test.invalid/callback";
+                        let reg_body = format!(
+                            r#"{{"redirect_uris":["{}"],"client_name":"huss-test"}}"#,
+                            test_redirect
+                        );
+                        let registered = if let Ok(reg_resp) = client.post(reg_url, &reg_body, "application/json").await {
                             let rs = reg_resp.status().as_u16();
                             if let Ok(rb) = reg_resp.text().await {
+                                // Must return client_id AND accept our attacker redirect_uri
                                 (rs == 200 || rs == 201) && rb.contains("client_id")
+                                    && rb.contains(test_redirect)
                             } else { false }
                         } else { false };
                         if registered {
