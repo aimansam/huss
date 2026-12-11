@@ -514,6 +514,10 @@ async fn main() -> Result<()> {
                 "s3.amazonaws.com", "elasticbeanstalk.com",
             ];
 
+            let cc_slds: &[&str] = &[
+                "co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go",
+            ];
+
             let mut domains = Vec::new();
             let mut direct_urls = Vec::new();
             for scope in &scopes {
@@ -522,7 +526,13 @@ async fn main() -> Result<()> {
                         direct_urls.push(scope.url.clone());
                         let host = host.to_string();
                         let parts: Vec<&str> = host.split('.').collect();
-                        let root = if parts.len() >= 2 {
+                        // Handle multi-part TLDs: co.jp, com.cn, org.uk, etc.
+                        let root = if parts.len() >= 3
+                            && parts[parts.len() - 1].len() <= 2
+                            && cc_slds.contains(&parts[parts.len() - 2])
+                        {
+                            format!("{}.{}.{}", parts[parts.len() - 3], parts[parts.len() - 2], parts[parts.len() - 1])
+                        } else if parts.len() >= 2 {
                             format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
                         } else {
                             host.clone()

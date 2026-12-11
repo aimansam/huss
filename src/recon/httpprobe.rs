@@ -108,7 +108,8 @@ fn extract_title(body: &str) -> Option<String> {
         return None;
     }
     Some(if title.len() > 100 {
-        format!("{}...", &title[..97])
+        let truncated: String = title.chars().take(97).collect();
+        format!("{truncated}...")
     } else {
         title
     })
