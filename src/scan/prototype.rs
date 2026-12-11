@@ -49,10 +49,13 @@ impl Scanner for PrototypePollutionScanner {
                         && !baseline.contains(&pollution_sig)
                         && !baseline.contains(&pollution_sig_spaced)
                     {
-                        // Exclude if it appears inside a "currentQuery" or query string context
+                        // Exclude if it appears inside a "currentQuery" context —
+                        // Drupal/CMS sites echo query params back in JSON settings
                         let is_query_reflection = body.contains("currentQuery")
-                            && body.contains(&format!("__proto__[{marker}]"))
-                            || body.contains(&format!("__proto__%5B{marker}%5D"));
+                            && (body.contains(&format!("__proto__[{marker}]"))
+                                || body.contains(&format!("__proto__%5B{marker}%5D"))
+                                || body.contains(&format!("constructor[prototype][{marker}]"))
+                                || body.contains(&format!("constructor%5Bprototype%5D%5B{marker}%5D")));
                         if !is_query_reflection {
                             findings.push(Finding {
                                 finding_type: "prototype-pollution".to_string(),
