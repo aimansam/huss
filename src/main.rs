@@ -168,6 +168,25 @@ enum Commands {
         depth: usize,
     },
 
+    /// Bug bounty pipeline: pull HackerOne scopes -> subs -> probe -> crawl -> scan
+    Bounty {
+        /// HackerOne program handle (e.g. "shopify"), or "all" for all bounty programs
+        #[arg(short, long)]
+        program: String,
+
+        /// Crawl depth
+        #[arg(long, default_value = "2")]
+        depth: usize,
+
+        /// Output file for findings (JSONL)
+        #[arg(long)]
+        out: Option<String>,
+
+        /// Skip subdomain enumeration, scan scope domains directly
+        #[arg(long)]
+        no_subs: bool,
+    },
+
     /// Generate bug bounty report from scan results
     Report {
         /// Input file with scan findings (JSON from --ai or --format json)
@@ -471,6 +490,124 @@ async fn main() -> Result<()> {
             writer.success("Auto scan complete");
         }
 
+        Commands::Bounty { program, depth, out: _, no_subs } => {
+            writer.info(&format!("Bug bounty pipeline: program={program}"));
+
+            // Phase 1: Fetch HackerOne scopes
+            writer.info("Phase 1: Fetching HackerOne program scopes");
+            let scopes = fetch_h1_scopes(&client, &program).await?;
+            if scopes.is_empty() {
+                anyhow::bail!("No in-scope URLs found for program '{program}'");
+            }
+            writer.success(&format!("Got {} scope URLs", scopes.len()));
+
+            // Extract unique root domains for subdomain enumeration
+            let mut domains = Vec::new();
+            let mut direct_urls = Vec::new();
+            for scope in &scopes {
+                if let Ok(parsed) = url::Url::parse(&scope.url) {
+                    if let Some(host) = parsed.host_str() {
+                        direct_urls.push(scope.url.clone());
+                        let host = host.to_string();
+                        // Extract root domain (last 2 parts) for subdomain enum
+                        let parts: Vec<&str> = host.split('.').collect();
+                        let root = if parts.len() >= 2 {
+                            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+                        } else {
+                            host.clone()
+                        };
+                        if !domains.contains(&root) {
+                            domains.push(root);
+                        }
+                    }
+                }
+            }
+            writer.success(&format!("{} root domains, {} direct URLs", domains.len(), direct_urls.len()));
+
+            // Phase 2: Subdomain enumeration (unless --no-subs)
+            let mut all_hosts: Vec<String> = direct_urls.clone();
+            if !no_subs {
+                writer.info("Phase 2: Subdomain enumeration");
+                let enumerator = recon::SubdomainEnumerator::new(client.clone(), true);
+                for domain in &domains {
+                    match enumerator.enumerate(domain).await {
+                        Ok(subs) => {
+                            writer.info(&format!("  {domain}: {} subdomains", subs.len()));
+                            for s in subs {
+                                if !all_hosts.contains(&s.domain) {
+                                    all_hosts.push(s.domain);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            writer.info(&format!("  {domain}: enum failed: {e}"));
+                        }
+                    }
+                }
+                writer.success(&format!("{} total hosts after subdomain enum", all_hosts.len()));
+            }
+
+            // Phase 3: HTTP probing
+            writer.info("Phase 3: HTTP probing");
+            let prober = recon::HttpProber::new(client.clone(), cli.threads, true);
+            let live = prober.probe(all_hosts).await;
+            writer.success(&format!("{} live hosts", live.len()));
+
+            if live.is_empty() {
+                writer.info("No live hosts found, nothing to scan");
+                return Ok(());
+            }
+
+            // Phase 4: Subdomain takeover check
+            writer.info("Phase 4: Subdomain takeover check");
+            let live_domains: Vec<String> = live.iter().map(|h| {
+                url::Url::parse(&h.url).ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                    .unwrap_or_default()
+            }).filter(|d| !d.is_empty()).collect();
+            let checker = recon::TakeoverChecker::new(client.clone(), true);
+            let takeover_findings = checker.check(&live_domains).await;
+            for f in &takeover_findings {
+                writer.write(f.clone());
+            }
+            writer.success(&format!("{} takeover findings", takeover_findings.len()));
+
+            // Phase 5: Crawl + Scan
+            writer.info("Phase 5: Crawl and scan");
+            let mut scan_targets = Vec::new();
+            for host in &live {
+                let crawler = crawl::Crawler::new(client.clone(), cli.threads, depth, true);
+                if let Ok(result) = crawler.crawl(&host.url).await {
+                    for url in &result.urls {
+                        if url.contains('?') {
+                            scan_targets.push(url.clone());
+                        }
+                    }
+                    for form in &result.forms {
+                        if form.method == "GET" && !form.inputs.is_empty() {
+                            let params: String = form.inputs.iter()
+                                .map(|i| format!("{}=test", i.name))
+                                .collect::<Vec<_>>()
+                                .join("&");
+                            scan_targets.push(format!("{}?{}", form.action, params));
+                        }
+                    }
+                }
+                // Always scan base URL for secrets/headers
+                scan_targets.push(host.url.clone());
+            }
+            scan_targets.sort();
+            scan_targets.dedup();
+
+            writer.success(&format!("{} scan targets", scan_targets.len()));
+            writer.info("Phase 6: Vulnerability scanning");
+
+            let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);
+            engine.scan_urls(scan_targets).await;
+
+            writer.success("Bounty pipeline complete");
+        }
+
         Commands::Report {
             input,
             target,
@@ -608,4 +745,103 @@ fn parse_findings_input(content: &str) -> Result<Vec<output::Finding>> {
     }
 
     anyhow::bail!("Could not parse input as JSON findings, AI report, or JSONL")
+}
+
+#[derive(Debug, Clone)]
+struct H1Scope {
+    url: String,
+    #[allow(dead_code)]
+    program: String,
+}
+
+async fn fetch_h1_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
+    let mut scopes = Vec::new();
+    let mut cursor: Option<String> = None;
+    let page_size = 100;
+
+    if program != "all" {
+        // Single program
+        let query = format!(
+            r#"{{"query":"query {{ team(handle:\"{program}\") {{ structured_scopes(first:100, archived:false) {{ edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }}"}}"#
+        );
+        let resp = client.post("https://hackerone.com/graphql", &query, "application/json").await?;
+        let body = resp.text().await?;
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+
+        if let Some(edges) = v.pointer("/data/team/structured_scopes/edges").and_then(|e| e.as_array()) {
+            for edge in edges {
+                let node = &edge["node"];
+                let asset_type = node["asset_type"].as_str().unwrap_or("");
+                let eligible = node["eligible_for_bounty"].as_bool().unwrap_or(false);
+                let identifier = node["asset_identifier"].as_str().unwrap_or("").trim().to_string();
+
+                if (asset_type == "URL" || asset_type == "API") && eligible {
+                    if let Some(url) = normalize_scope_url(&identifier) {
+                        scopes.push(H1Scope { url, program: program.to_string() });
+                    }
+                }
+            }
+        }
+        return Ok(scopes);
+    }
+
+    // All programs
+    loop {
+        let after = cursor.as_ref().map(|c| format!(r#", after:"{}""#, c)).unwrap_or_default();
+        let query = format!(
+            r#"{{"query":"query {{ teams(first:{page_size}{after}, secure_order_by:{{started_accepting_at:{{_direction:DESC}}}}, where:{{offers_bounties:{{_eq:true}}}}) {{ total_count pageInfo {{ hasNextPage endCursor }} edges {{ node {{ handle structured_scopes(first:50, archived:false) {{ edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }} }} }}"}}"#
+        );
+        let resp = client.post("https://hackerone.com/graphql", &query, "application/json").await?;
+        let body = resp.text().await?;
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+
+        let teams = v.pointer("/data/teams").unwrap_or(&serde_json::Value::Null);
+        if let Some(edges) = teams.pointer("/edges").and_then(|e| e.as_array()) {
+            for edge in edges {
+                let handle = edge.pointer("/node/handle").and_then(|h| h.as_str()).unwrap_or("");
+                if let Some(scope_edges) = edge.pointer("/node/structured_scopes/edges").and_then(|e| e.as_array()) {
+                    for se in scope_edges {
+                        let node = &se["node"];
+                        let asset_type = node["asset_type"].as_str().unwrap_or("");
+                        let eligible = node["eligible_for_bounty"].as_bool().unwrap_or(false);
+                        let identifier = node["asset_identifier"].as_str().unwrap_or("").trim().to_string();
+
+                        if (asset_type == "URL" || asset_type == "API") && eligible {
+                            if let Some(url) = normalize_scope_url(&identifier) {
+                                if !scopes.iter().any(|s| s.url == url) {
+                                    scopes.push(H1Scope { url, program: handle.to_string() });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_next = teams.pointer("/pageInfo/hasNextPage").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !has_next {
+            break;
+        }
+        cursor = teams.pointer("/pageInfo/endCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+
+    Ok(scopes)
+}
+
+fn normalize_scope_url(identifier: &str) -> Option<String> {
+    if identifier.starts_with("http") {
+        if let Ok(parsed) = url::Url::parse(identifier) {
+            if parsed.host_str().is_some() {
+                return Some(format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap()));
+            }
+        }
+    } else if identifier.starts_with("*.") {
+        let base = &identifier[2..];
+        if base.contains('.') {
+            return Some(format!("https://{base}"));
+        }
+    } else if identifier.contains('.') && !identifier.contains(' ') {
+        return Some(format!("https://{identifier}"));
+    }
+    None
 }

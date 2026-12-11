@@ -71,8 +71,11 @@ impl SubdomainEnumerator {
         let h2 = spawn_source!("hackertarget", hackertarget);
         let h3 = spawn_source!("alienvault", alienvault);
         let h4 = spawn_source!("urlscan", urlscan);
+        let h5 = spawn_source!("rapiddns", rapiddns);
+        let h6 = spawn_source!("webarchive", webarchive);
+        let h7 = spawn_source!("threatcrowd", threatcrowd);
 
-        let _ = tokio::join!(h1, h2, h3, h4);
+        let _ = tokio::join!(h1, h2, h3, h4, h5, h6, h7);
 
         let results = Arc::try_unwrap(results)
             .unwrap_or_else(|a| {
@@ -158,5 +161,50 @@ impl SubdomainEnumerator {
             results: vec![],
         });
         Ok(result.results.into_iter().map(|r| r.page.domain).collect())
+    }
+
+    async fn rapiddns(client: &HttpClient, domain: &str) -> Result<Vec<String>> {
+        let url = format!("https://rapiddns.io/subdomain/{domain}?full=1");
+        let resp = client.get(&url).await?;
+        let body = resp.text().await?;
+
+        let re = regex::Regex::new(&format!(r"([a-zA-Z0-9][-a-zA-Z0-9]*\.)*{}", regex::escape(domain)))?;
+        let subs: Vec<String> = re.find_iter(&body).map(|m| m.as_str().to_string()).collect();
+        Ok(subs)
+    }
+
+    async fn webarchive(client: &HttpClient, domain: &str) -> Result<Vec<String>> {
+        let url = format!(
+            "https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=txt&fl=original&collapse=urlkey&limit=5000"
+        );
+        let resp = client.get(&url).await?;
+        let body = resp.text().await?;
+
+        let mut subs = Vec::new();
+        for line in body.lines() {
+            if let Ok(parsed) = url::Url::parse(line.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    subs.push(host.to_string());
+                }
+            }
+        }
+        Ok(subs)
+    }
+
+    async fn threatcrowd(client: &HttpClient, domain: &str) -> Result<Vec<String>> {
+        let url = format!("https://www.threatcrowd.org/searchApi/v2/domain/report/?domain={domain}");
+        let resp = client.get(&url).await?;
+        let body = resp.text().await?;
+
+        #[derive(serde::Deserialize)]
+        struct ThreatReport {
+            #[serde(default)]
+            subdomains: Vec<String>,
+        }
+
+        let result: ThreatReport = serde_json::from_str(&body).unwrap_or(ThreatReport {
+            subdomains: vec![],
+        });
+        Ok(result.subdomains)
     }
 }
