@@ -214,48 +214,63 @@ impl Scanner for CmdInjectionScanner {
                 }
             }
 
-            // Time-based blind detection
+            // Time-based blind detection — proportional delay verification
             for probe in CMD_PROBES.iter().filter(|p| p.blind) {
-                // Control: measure normal request time first
                 let control_url = replace_param(url, param_name, "husstest");
-                let ctrl_start = std::time::Instant::now();
-                let _ = client.get(&control_url).await;
-                let ctrl_time = ctrl_start.elapsed();
 
-                let test_url = replace_param(url, param_name, probe.payload);
-                let start = std::time::Instant::now();
-                if let Ok(_resp) = client.get(&test_url).await {
-                    let elapsed = start.elapsed();
-                    // Must be 4s+ AND at least 3s slower than control
-                    if elapsed.as_secs() >= 4 && elapsed.as_secs_f64() - ctrl_time.as_secs_f64() > 3.0 {
-                        // Confirm: control again, then payload again
-                        let ctrl2_start = std::time::Instant::now();
-                        let _ = client.get(&control_url).await;
-                        let ctrl2_time = ctrl2_start.elapsed();
-
-                        let start2 = std::time::Instant::now();
-                        let _ = client.get(&test_url).await;
-                        let elapsed2 = start2.elapsed();
-
-                        if elapsed2.as_secs() >= 4 && elapsed2.as_secs_f64() - ctrl2_time.as_secs_f64() > 3.0 {
-                            findings.push(Finding {
-                                finding_type: "command-injection-blind".to_string(),
-                                severity: Severity::Critical,
-                                url: test_url,
-                                method: Some("GET".to_string()),
-                                parameter: Some(param_name.clone()),
-                                payload: Some(probe.payload.to_string()),
-                                evidence: Some(format!(
-                                    "Time-based: {:.1}s vs control {:.1}s (x2: {:.1}s vs {:.1}s)",
-                                    elapsed.as_secs_f64(),
-                                    ctrl_time.as_secs_f64(),
-                                    elapsed2.as_secs_f64(),
-                                    ctrl2_time.as_secs_f64(),
-                                )),
-                                status_code: None,
-                                extra: None,
-                            });
+                // 3 control requests to get stable baseline
+                let mut ctrl_times = Vec::new();
+                for _ in 0..3 {
+                    let s = std::time::Instant::now();
+                    let ctrl_resp = client.get(&control_url).await;
+                    ctrl_times.push(s.elapsed().as_secs_f64());
+                    if let Ok(r) = &ctrl_resp {
+                        if r.status().as_u16() == 403 {
+                            ctrl_times.clear();
                             break;
+                        }
+                    }
+                }
+                if ctrl_times.is_empty() { continue; }
+                let avg_ctrl = ctrl_times.iter().sum::<f64>() / ctrl_times.len() as f64;
+
+                // Build sleep 5 and sleep 10 variants
+                let payload_5 = probe.payload.to_string();
+                let payload_10 = payload_5
+                    .replace("sleep 5", "sleep 10")
+                    .replace("-c 5", "-c 10");
+
+                let test5_url = replace_param(url, param_name, &payload_5);
+                let s5 = std::time::Instant::now();
+                if let Ok(r5) = client.get(&test5_url).await {
+                    let t5 = s5.elapsed().as_secs_f64();
+                    if r5.status().as_u16() == 403 { continue; }
+
+                    if t5 >= 4.0 && t5 - avg_ctrl > 3.0 {
+                        // Verify with sleep 10 — should take ~2x
+                        let test10_url = replace_param(url, param_name, &payload_10);
+                        let s10 = std::time::Instant::now();
+                        if let Ok(r10) = client.get(&test10_url).await {
+                            let t10 = s10.elapsed().as_secs_f64();
+                            if r10.status().as_u16() == 403 { continue; }
+
+                            if t10 >= 8.0 && t10 > t5 * 1.5 && t10 - avg_ctrl > 7.0 {
+                                findings.push(Finding {
+                                    finding_type: "command-injection-blind".to_string(),
+                                    severity: Severity::Critical,
+                                    url: test5_url,
+                                    method: Some("GET".to_string()),
+                                    parameter: Some(param_name.clone()),
+                                    payload: Some(probe.payload.to_string()),
+                                    evidence: Some(format!(
+                                        "Time-based: sleep(5)={:.1}s, sleep(10)={:.1}s, control={:.1}s (proportional)",
+                                        t5, t10, avg_ctrl,
+                                    )),
+                                    status_code: None,
+                                    extra: None,
+                                });
+                                break;
+                            }
                         }
                     }
                 }

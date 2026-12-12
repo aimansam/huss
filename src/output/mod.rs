@@ -1,6 +1,6 @@
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
@@ -67,6 +67,7 @@ pub struct OutputWriter {
     ai_mode: bool,
     min_severity: Option<Severity>,
     findings: Mutex<Vec<Finding>>,
+    seen: Mutex<HashSet<String>>,
 }
 
 impl OutputWriter {
@@ -90,6 +91,7 @@ impl OutputWriter {
             ai_mode,
             min_severity,
             findings: Mutex::new(Vec::new()),
+            seen: Mutex::new(HashSet::new()),
         })
     }
 
@@ -97,9 +99,24 @@ impl OutputWriter {
         self.ai_mode
     }
 
+    fn dedup_key(f: &Finding) -> String {
+        let host = url::Url::parse(&f.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_default();
+        format!("{}|{}", f.finding_type, host)
+    }
+
     pub fn write(&self, f: Finding) {
         if let Some(ref min) = self.min_severity {
             if f.severity > *min {
+                return;
+            }
+        }
+
+        let key = Self::dedup_key(&f);
+        if let Ok(mut seen) = self.seen.lock() {
+            if !seen.insert(key) {
                 return;
             }
         }

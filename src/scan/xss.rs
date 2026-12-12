@@ -149,8 +149,44 @@ fn is_in_html_context(body: &str, payload: &str) -> bool {
             }
         }
 
-        // Check if inside a <script> tag
         let before_lower_full = before.to_lowercase();
+
+        // Skip if inside <title> tag — not executable
+        {
+            let last_open = before_lower_full.rfind("<title");
+            let last_close = before_lower_full.rfind("</title");
+            if matches!((last_open, last_close), (Some(o), Some(c)) if o > c)
+                || matches!((last_open, last_close), (Some(_), None))
+            {
+                continue;
+            }
+        }
+
+        // Skip if inside <textarea> — not executable
+        {
+            let last_open = before_lower_full.rfind("<textarea");
+            let last_close = before_lower_full.rfind("</textarea");
+            if matches!((last_open, last_close), (Some(o), Some(c)) if o > c)
+                || matches!((last_open, last_close), (Some(_), None))
+            {
+                continue;
+            }
+        }
+
+        // Skip if inside a <meta> tag — not executable
+        {
+            let last_lt = before_lower_full.rfind('<');
+            if let Some(lt) = last_lt {
+                let tag_start = &before_lower_full[lt..];
+                if tag_start.starts_with("<meta ")
+                    && !before_lower_full[lt..].contains('>')
+                {
+                    continue;
+                }
+            }
+        }
+
+        // Check if inside a <script> tag
         let in_script = {
             let last_open = before_lower_full.rfind("<script");
             let last_close = before_lower_full.rfind("</script");
@@ -160,6 +196,19 @@ fn is_in_html_context(body: &str, payload: &str) -> bool {
                 _ => false,
             }
         };
+
+        // Skip if inside <script type="application/ld+json"> — JSON, not JS
+        if in_script {
+            if let Some(script_pos) = before_lower_full.rfind("<script") {
+                let script_tag = &before_lower_full[script_pos..];
+                if let Some(gt) = script_tag.find('>') {
+                    let tag = &script_tag[..gt];
+                    if tag.contains("application/ld+json") || tag.contains("application/json") {
+                        continue;
+                    }
+                }
+            }
+        }
 
         if in_script {
             // Inside a script tag — check if we're in a JSON string context
@@ -215,6 +264,20 @@ fn is_in_html_context(body: &str, payload: &str) -> bool {
         // Not in script — check HTML context
         let before_200 = &before[before.len().saturating_sub(200)..];
         let before_lower = before_200.to_lowercase();
+
+        // javascript: payloads only execute in href=/src=/action= attributes,
+        // not in raw HTML text, title, meta, etc.
+        if payload.starts_with("javascript:") {
+            let last_gt = before_lower.rfind('>').unwrap_or(0);
+            let tag_region = &before_lower[last_gt..];
+            let in_link_attr = tag_region.contains("href=")
+                || tag_region.contains("src=")
+                || tag_region.contains("action=");
+            if !in_link_attr {
+                continue;
+            }
+            return true;
+        }
 
         // If inside a non-executable attribute (data-*, value=, class=, etc.)
         let last_gt = before_lower.rfind('>').unwrap_or(0);

@@ -32,6 +32,23 @@ impl Scanner for HostHeaderScanner {
 
             // Check if evil host reflected in actionable context (not just HTML comments or error pages)
             if body.contains(evil) && status != 404 && status != 400 {
+                let body_lower = body.to_lowercase();
+                // Skip Bitly branded domain landing pages
+                if body_lower.contains("bitly") || body_lower.contains("branded-short-domains") {
+                    return Ok(findings);
+                }
+                // Skip imgix CDN setup pages
+                if body_lower.contains("imgix.com") && body_lower.contains("utm_source") {
+                    return Ok(findings);
+                }
+                // Skip WWW-Authenticate realm reflection (not exploitable for bounty)
+                if let Some(www_auth) = resp_headers.get("www-authenticate") {
+                    if let Ok(v) = www_auth.to_str() {
+                        if v.contains(evil) {
+                            return Ok(findings);
+                        }
+                    }
+                }
                 if let Some(context) = find_reflection_context(&body, evil) {
                     findings.push(Finding {
                         finding_type: "host-header-injection".to_string(),
@@ -151,14 +168,29 @@ impl Scanner for HostHeaderScanner {
                 let status = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 let body_len = body.len();
-                // Require: original was 401/403 AND bypass gives 200
-                // AND response body differs significantly (>20% size difference)
                 if status == 200 && (baseline_status == 403 || baseline_status == 401)
                     && body_len > baseline_len
                 {
                     let size_diff = body_len - baseline_len;
                     let min_len = baseline_len.max(1);
                     if size_diff * 100 / min_len > 20 {
+                        // Retry confirmation: baseline must still be 403 and bypass still 200
+                        let confirm_baseline = client.get(url).await;
+                        let confirm_bl_status = confirm_baseline
+                            .map(|r| r.status().as_u16())
+                            .unwrap_or(0);
+                        if confirm_bl_status != 403 && confirm_bl_status != 401 {
+                            continue; // baseline flipped — flaky server
+                        }
+                        let confirm_bypass = client.get_with_headers(url, &headers).await;
+                        let confirm_status = if let Ok(r) = confirm_bypass {
+                            let s = r.status().as_u16();
+                            let _ = r.text().await;
+                            s
+                        } else { 0 };
+                        if confirm_status != 200 {
+                            continue; // bypass didn't hold — flaky server
+                        }
                         findings.push(Finding {
                             finding_type: "access-bypass".to_string(),
                             severity: Severity::High,

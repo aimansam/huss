@@ -122,10 +122,10 @@ const PATHS: &[PathCheck] = &[
     },
     PathCheck {
         path: "/web.config",
-        signatures: &["<configuration>", "connectionString", "<appSettings>"],
+        signatures: &["connectionString", "<appSettings>", "password"],
         finding_type: "exposed-config",
         severity: Severity::High,
-        description: "IIS web.config exposed",
+        description: "IIS web.config exposed with sensitive settings",
     },
     PathCheck {
         path: "/.htaccess",
@@ -301,11 +301,33 @@ impl Scanner for ExposureScanner {
                 continue;
             }
 
+            let content_type = resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
             let body = resp.text().await.unwrap_or_default();
 
             // Skip empty responses
             if body.is_empty() {
                 continue;
+            }
+
+            // For .env files: must NOT be HTML (Shopify storefronts, SPAs return HTML for all paths)
+            if check.path == "/.env" || check.path == "/.aws/credentials" {
+                if content_type.contains("text/html") || body.trim_start().starts_with("<!doctype")
+                    || body.trim_start().starts_with("<!DOCTYPE") || body.trim_start().starts_with("<html")
+                {
+                    continue;
+                }
+            }
+
+            // For actuator/debug endpoints: detect SPA catch-all routes
+            // If the response is HTML and matches the homepage size, it's a catch-all
+            if check.path.starts_with("/actuator") || check.path.starts_with("/debug") {
+                if content_type.contains("text/html") {
+                    continue; // Actuator endpoints return JSON, not HTML
+                }
             }
 
             // Soft-404 detection: if body length is similar to baseline 404 and no signatures match,

@@ -145,22 +145,40 @@ impl Scanner for SstiScanner {
                             } else { false }
                         } else { false };
                         if has_expected && !only_url_reflected && !body.contains(probe.payload) && !fresh_baseline_has {
-                            confirmed_engine = Some(probe.engine.to_string());
-                            findings.push(Finding {
-                                finding_type: "ssti".to_string(),
-                                severity: Severity::Critical,
-                                url: test_url,
-                                method: Some("GET".to_string()),
-                                parameter: Some(param_name.clone()),
-                                payload: Some(probe.payload.to_string()),
-                                evidence: Some(format!(
-                                    "Template engine: {} — evaluated to '{}'",
-                                    probe.engine, probe.expected
-                                )),
-                                status_code: None,
-                                extra: None,
-                            });
-                            break;
+                            // Double-computation verification for numeric probes:
+                            // test a second different math expression to rule out
+                            // transient page content matching the expected number
+                            let double_confirmed = if probe.expected.chars().all(|c| c.is_ascii_digit()) {
+                                let verify = get_verification_probe(probe.engine);
+                                if let Some((v_payload, v_expected)) = verify {
+                                    let v_url = replace_param(url, param_name, v_payload);
+                                    if let Ok(v_resp) = client.get(&v_url).await {
+                                        if let Ok(v_body) = v_resp.text().await {
+                                            has_standalone_number(&v_body, v_expected)
+                                                && !baseline.contains(v_expected)
+                                        } else { false }
+                                    } else { false }
+                                } else { true }
+                            } else { true };
+
+                            if double_confirmed {
+                                confirmed_engine = Some(probe.engine.to_string());
+                                findings.push(Finding {
+                                    finding_type: "ssti".to_string(),
+                                    severity: Severity::Critical,
+                                    url: test_url,
+                                    method: Some("GET".to_string()),
+                                    parameter: Some(param_name.clone()),
+                                    payload: Some(probe.payload.to_string()),
+                                    evidence: Some(format!(
+                                        "Template engine: {} — evaluated to '{}'",
+                                        probe.engine, probe.expected
+                                    )),
+                                    status_code: None,
+                                    extra: None,
+                                });
+                                break;
+                            }
                         }
                     }
                 }
@@ -236,6 +254,19 @@ impl Scanner for SstiScanner {
         }
 
         Ok(findings)
+    }
+}
+
+fn get_verification_probe(engine: &str) -> Option<(&'static str, &'static str)> {
+    match engine {
+        "jinja2/twig" => Some(("{{83*59}}", "4897")),
+        "jinja2" => Some(("{{83*59}}", "4897")),
+        "freemarker/velocity" => Some(("${83*59}", "4897")),
+        "ruby-erb/java-el" => Some(("#{83*59}", "4897")),
+        "erb/ejs" => Some(("<%= 83*59 %>", "4897")),
+        "smarty" => Some(("{83*59}", "4897")),
+        "handlebars" => Some(("{{=83*59}}", "4897")),
+        _ => None,
     }
 }
 
