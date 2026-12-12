@@ -86,6 +86,26 @@ huss auto -d target.com
 huss auto -d target.com --depth 3 -t 20 -o report.json --format json
 ```
 
+### Bounty (HackerOne)
+
+Pull HackerOne scopes and run the recon → probe → takeover → crawl → scan pipeline.
+
+```bash
+# One program
+huss bounty -p shopify --out results/
+
+# Every bounty program; resumable per program
+huss bounty -p all --out results/ --depth 2
+
+# Scope-only: no subdomain enumeration, scan the exact in-scope URLs
+huss bounty -p all --no-subs --out results/
+```
+
+`--out` is a directory: each program gets `<handle>.jsonl` plus a
+`<handle>.jsonl.done` marker when it completes. Re-running skips completed
+programs and appends to partial files without duplicating findings. Every
+finding carries the program handle in `extra.program`.
+
 ### Report
 
 Generate bug bounty reports from scan results. Outputs markdown or JSON with CVSS 3.1 scores, CWE mapping, impact analysis, PoC, and remediation.
@@ -102,6 +122,7 @@ cat findings.json | huss report -i -
 |------|-------------|
 | `-t, --threads` | Concurrent threads (default: 10) |
 | `--timeout` | Request timeout in seconds (default: 10) |
+| `--rate-limit` | Per-host request rate limit in requests/second (default: 5, 0 disables) |
 | `--proxy` | HTTP proxy, e.g. `http://127.0.0.1:8080` |
 | `--user-agent` | Custom User-Agent |
 | `-H, --header` | Custom header (`key:value`), repeatable |

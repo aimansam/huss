@@ -1,7 +1,7 @@
 use colored::Colorize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -68,6 +68,7 @@ pub struct OutputWriter {
     min_severity: Option<Severity>,
     findings: Mutex<Vec<Finding>>,
     seen: Mutex<HashSet<String>>,
+    program: Mutex<Option<String>>,
 }
 
 impl OutputWriter {
@@ -78,8 +79,47 @@ impl OutputWriter {
         ai_mode: bool,
         min_severity: Option<Severity>,
     ) -> anyhow::Result<Self> {
+        Self::create(path, format, no_color, ai_mode, min_severity, false)
+    }
+
+    /// Resumable variant: appends to an existing JSONL file and preloads the
+    /// dedup set so re-running a program does not duplicate findings.
+    pub fn resume(
+        path: Option<&str>,
+        format: &str,
+        no_color: bool,
+        ai_mode: bool,
+        min_severity: Option<Severity>,
+    ) -> anyhow::Result<Self> {
+        Self::create(path, format, no_color, ai_mode, min_severity, true)
+    }
+
+    fn create(
+        path: Option<&str>,
+        format: &str,
+        no_color: bool,
+        ai_mode: bool,
+        min_severity: Option<Severity>,
+        append: bool,
+    ) -> anyhow::Result<Self> {
+        let mut seen = HashSet::new();
+        let mut findings = Vec::new();
+
         let file = if let Some(p) = path {
-            Some(File::create(p)?)
+            let exists = std::path::Path::new(p).exists();
+            if append && exists {
+                if let Ok(content) = std::fs::read_to_string(p) {
+                    for line in content.lines() {
+                        if let Ok(f) = serde_json::from_str::<Finding>(line) {
+                            seen.insert(Self::dedup_key(&f));
+                            findings.push(f);
+                        }
+                    }
+                }
+                Some(OpenOptions::new().create(true).append(true).open(p)?)
+            } else {
+                Some(File::create(p)?)
+            }
         } else {
             None
         };
@@ -90,8 +130,9 @@ impl OutputWriter {
             no_color: no_color || ai_mode,
             ai_mode,
             min_severity,
-            findings: Mutex::new(Vec::new()),
-            seen: Mutex::new(HashSet::new()),
+            findings: Mutex::new(findings),
+            seen: Mutex::new(seen),
+            program: Mutex::new(None),
         })
     }
 
@@ -99,18 +140,42 @@ impl OutputWriter {
         self.ai_mode
     }
 
-    fn dedup_key(f: &Finding) -> String {
-        let host = url::Url::parse(&f.url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_string()))
-            .unwrap_or_default();
-        format!("{}|{}", f.finding_type, host)
+    /// Tags every subsequent finding with the program handle.
+    pub fn set_program(&self, program: Option<String>) {
+        if let Ok(mut p) = self.program.lock() {
+            *p = program;
+        }
     }
 
-    pub fn write(&self, f: Finding) {
+    fn dedup_key(f: &Finding) -> String {
+        let parsed = url::Url::parse(&f.url).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_default();
+        let path = parsed.as_ref().map(|u| u.path()).unwrap_or("");
+        format!(
+            "{}|{}|{}|{}|{}",
+            f.finding_type,
+            host,
+            path,
+            f.parameter.as_deref().unwrap_or(""),
+            f.payload.as_deref().unwrap_or("")
+        )
+    }
+
+    pub fn write(&self, mut f: Finding) {
         if let Some(ref min) = self.min_severity {
             if f.severity > *min {
                 return;
+            }
+        }
+
+        if let Ok(p) = self.program.lock() {
+            if let Some(program) = p.as_ref() {
+                f.extra
+                    .get_or_insert_with(HashMap::new)
+                    .insert("program".to_string(), program.clone());
             }
         }
 
@@ -124,18 +189,18 @@ impl OutputWriter {
         if !self.ai_mode {
             let line = self.format_finding(&f);
             println!("{line}");
+        }
 
-            if let Ok(mut file) = self.file.lock() {
-                if let Some(ref mut file) = *file {
-                    match self.format.as_str() {
-                        "json" | "jsonl" => {
-                            if let Ok(data) = serde_json::to_string(&f) {
-                                let _ = writeln!(file, "{data}");
-                            }
+        if let Ok(mut file) = self.file.lock() {
+            if let Some(ref mut file) = *file {
+                match self.format.as_str() {
+                    "json" | "jsonl" => {
+                        if let Ok(data) = serde_json::to_string(&f) {
+                            let _ = writeln!(file, "{data}");
                         }
-                        _ => {
-                            let _ = writeln!(file, "[{}] [{}] {}", f.severity, f.finding_type, f.url);
-                        }
+                    }
+                    _ => {
+                        let _ = writeln!(file, "[{}] [{}] {}", f.severity, f.finding_type, f.url);
                     }
                 }
             }
@@ -346,5 +411,60 @@ impl OutputWriter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(url: &str, param: &str) -> Finding {
+        Finding {
+            finding_type: "xss-reflected".to_string(),
+            severity: Severity::High,
+            url: url.to_string(),
+            method: Some("GET".to_string()),
+            parameter: Some(param.to_string()),
+            payload: Some("javascript:alert(1)".to_string()),
+            evidence: None,
+            status_code: Some(200),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn dedup_key_separates_paths_and_params() {
+        let a = OutputWriter::dedup_key(&finding("https://x.test/a?q=1", "q"));
+        let b = OutputWriter::dedup_key(&finding("https://x.test/a?q=2", "q"));
+        let c = OutputWriter::dedup_key(&finding("https://x.test/b?q=1", "q"));
+        assert_eq!(a, b, "same endpoint and parameter should dedupe");
+        assert_ne!(a, c, "different paths must not dedupe");
+    }
+
+    #[test]
+    fn resume_appends_without_duplicates_and_tags_program() {
+        let path = std::env::temp_dir().join(format!("huss_resume_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap();
+
+        {
+            let w = OutputWriter::resume(Some(path_str), "jsonl", true, true, None).unwrap();
+            w.set_program(Some("demo".to_string()));
+            w.write(finding("https://x.test/a?q=1", "q"));
+            w.write(finding("https://x.test/a?q=1", "q"));
+        }
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first.lines().count(), 1, "duplicate write must be suppressed");
+        assert!(first.contains("\"program\":\"demo\""));
+
+        {
+            let w = OutputWriter::resume(Some(path_str), "jsonl", true, true, None).unwrap();
+            w.write(finding("https://x.test/a?q=1", "q"));
+            w.write(finding("https://x.test/a?q=1", "r"));
+        }
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(second.lines().count(), 2, "resume must skip preloaded finding only");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -5,7 +5,7 @@ You are an AI agent using `huss`, a web penetration testing CLI for authorized b
 ## Quick Reference
 
 ```
-huss [--ai] [--proxy URL] [-t THREADS] [--timeout SECS] <COMMAND>
+huss [--ai] [--proxy URL] [-t THREADS] [--timeout SECS] [--rate-limit RPS] <COMMAND>
 ```
 
 **Always use `--ai` flag.** It outputs compact JSON to stdout with no banners, colors, progress bars, or noise. Findings are deduplicated, sorted by severity, and info-level findings are filtered out.
@@ -200,6 +200,7 @@ Each finding:
 | `--proxy http://127.0.0.1:8080` | Route through Burp for manual verification |
 | `-t 20` | Increase threads for large targets |
 | `--timeout 15` | Slow targets |
+| `--rate-limit 2` | Polite scanning; avoids 429s and WAF bans (default 5 rps/host) |
 | `-o report.json` | Save to file |
 | `-L` | Follow redirects (useful for probe/crawl) |
 | `-H "Authorization: Bearer TOKEN"` | Authenticated scanning |

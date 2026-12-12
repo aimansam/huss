@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long, default_value = "10", global = true)]
     timeout: u64,
 
+    /// Per-host request rate limit in requests/second (0 disables)
+    #[arg(long, default_value = "5", global = true)]
+    rate_limit: f64,
+
     /// HTTP proxy (e.g. http://127.0.0.1:8080)
     #[arg(long, global = true)]
     proxy: Option<String>,
@@ -178,7 +182,7 @@ enum Commands {
         #[arg(long, default_value = "2")]
         depth: usize,
 
-        /// Output file for findings (JSONL)
+        /// Output directory for per-program JSONL findings (resumable)
         #[arg(long)]
         out: Option<String>,
 
@@ -233,6 +237,7 @@ async fn main() -> Result<()> {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36".to_string()
         }),
         headers: custom_headers,
+        rate_limit_rps: Some(cli.rate_limit).filter(|r| *r > 0.0),
     };
 
     let client = HttpClient::new(http_opts)?;
@@ -244,6 +249,7 @@ async fn main() -> Result<()> {
         cli.min_severity.as_deref().and_then(output::Severity::from_str)
     };
 
+    let min_severity_template = min_severity.clone();
     let writer = Arc::new(OutputWriter::new(
         cli.output.as_deref(),
         &cli.format,
@@ -490,27 +496,65 @@ async fn main() -> Result<()> {
             writer.success("Auto scan complete");
         }
 
-        Commands::Bounty { program, depth, out: _, no_subs } => {
-            // Deep pass: iterate per-program when scanning all with subs
-            if program == "all" && !no_subs {
+        Commands::Bounty { program, depth, out, no_subs } => {
+            let out_dir = out.as_deref();
+
+            // Iterate per program so every finding keeps its program handle.
+            if program == "all" {
                 writer.info("Deep scan: fetching all program handles");
                 let handles = fetch_h1_handles(&client).await?;
                 writer.success(&format!("{} bounty programs to scan", handles.len()));
+
+                if let Some(dir) = out_dir {
+                    std::fs::create_dir_all(dir)?;
+                }
 
                 for (i, handle) in handles.iter().enumerate() {
                     writer.info(&format!("[{}/{}] Program: {handle}", i + 1, handles.len()));
                     let scopes = match fetch_h1_scopes(&client, handle).await {
                         Ok(s) if !s.is_empty() => s,
-                        _ => { writer.info(&format!("  {handle}: no URL scopes, skipping")); continue; }
+                        _ => {
+                            writer.info(&format!("  {handle}: no URL scopes, skipping"));
+                            continue;
+                        }
                     };
+
+                    // Resume: a completed program leaves a .done marker next to
+                    // its JSONL file, so re-runs skip it entirely.
+                    let program_writer = if let Some(dir) = out_dir {
+                        let path = format!("{dir}/{handle}.jsonl");
+                        if std::path::Path::new(&format!("{path}.done")).exists() {
+                            writer.info(&format!("  {handle}: already complete, skipping"));
+                            continue;
+                        }
+                        let w = Arc::new(OutputWriter::resume(
+                            Some(&path),
+                            "jsonl",
+                            cli.no_color,
+                            cli.ai,
+                            min_severity_template.clone(),
+                        )?);
+                        w.set_program(Some((*handle).to_string()));
+                        w
+                    } else {
+                        writer.clone()
+                    };
+
                     let result = tokio::time::timeout(
                         std::time::Duration::from_secs(600),
                         run_bounty_pipeline(
-                            &client, &writer, &scopes, cli.threads, depth, false,
+                            &client, &program_writer, &scopes, cli.threads, depth, no_subs,
                         ),
                     ).await;
                     match result {
-                        Ok(Ok(())) => {},
+                        Ok(Ok(())) => {
+                            if let Some(dir) = out_dir {
+                                let _ = std::fs::write(
+                                    format!("{dir}/{handle}.jsonl.done"),
+                                    format!("{}\n", scopes.len()),
+                                );
+                            }
+                        }
                         Ok(Err(e)) => writer.info(&format!("  {handle}: error: {e}")),
                         Err(_) => writer.info(&format!("  {handle}: timed out after 10m, moving on")),
                     }
@@ -523,8 +567,25 @@ async fn main() -> Result<()> {
                     anyhow::bail!("No in-scope URLs found for program '{program}'");
                 }
                 writer.success(&format!("Got {} scope URLs", scopes.len()));
+
+                let program_writer = if let Some(dir) = out_dir {
+                    std::fs::create_dir_all(dir)?;
+                    let path = format!("{dir}/{program}.jsonl");
+                    let w = Arc::new(OutputWriter::resume(
+                        Some(&path),
+                        "jsonl",
+                        cli.no_color,
+                        cli.ai,
+                        min_severity_template.clone(),
+                    )?);
+                    w.set_program(Some(program.clone()));
+                    w
+                } else {
+                    writer.clone()
+                };
+
                 run_bounty_pipeline(
-                    &client, &writer, &scopes, cli.threads, depth, no_subs,
+                    &client, &program_writer, &scopes, cli.threads, depth, no_subs,
                 ).await?;
                 writer.success("Bounty pipeline complete");
             }
@@ -677,77 +738,91 @@ struct H1Scope {
 }
 
 async fn fetch_h1_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
-    let mut scopes = Vec::new();
-    let mut cursor: Option<String> = None;
-    let page_size = 100;
+    if program == "all" {
+        let handles = fetch_h1_handles(client).await?;
+        let mut all = Vec::new();
+        for handle in handles {
+            if let Ok(mut scopes) = fetch_h1_program_scopes(client, &handle).await {
+                all.append(&mut scopes);
+            }
+        }
+        return Ok(all);
+    }
 
-    if program != "all" {
-        // Single program
+    fetch_h1_program_scopes(client, program).await
+}
+
+/// Fetches every in-scope URL for one program, following the
+/// `structured_scopes` pagination cursor instead of silently capping at the
+/// first page.
+async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
+    let mut scopes: Vec<H1Scope> = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    loop {
+        let after = cursor
+            .as_ref()
+            .map(|c| format!(r#", after:"{}""#, c))
+            .unwrap_or_default();
         let query = format!(
-            r#"{{"query":"query {{ team(handle:\"{program}\") {{ structured_scopes(first:100, archived:false) {{ edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }}"}}"#
+            r#"{{"query":"query {{ team(handle:"{program}") {{ structured_scopes(first:100{after}, archived:false) {{ pageInfo {{ hasNextPage endCursor }} edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }}"}}"#
         );
-        let resp = client.post("https://hackerone.com/graphql", &query, "application/json").await?;
+        let resp = client
+            .post("https://hackerone.com/graphql", &query, "application/json")
+            .await?;
         let body = resp.text().await?;
         let v: serde_json::Value = serde_json::from_str(&body)?;
 
-        if let Some(edges) = v.pointer("/data/team/structured_scopes/edges").and_then(|e| e.as_array()) {
+        let conn = v
+            .pointer("/data/team/structured_scopes")
+            .unwrap_or(&serde_json::Value::Null);
+        if let Some(edges) = conn.pointer("/edges").and_then(|e| e.as_array()) {
             for edge in edges {
                 let node = &edge["node"];
                 let asset_type = node["asset_type"].as_str().unwrap_or("");
                 let eligible = node["eligible_for_bounty"].as_bool().unwrap_or(false);
-                let identifier = node["asset_identifier"].as_str().unwrap_or("").trim().to_string();
+                let identifier = node["asset_identifier"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
 
                 if (asset_type == "URL" || asset_type == "API") && eligible {
                     if let Some(url) = normalize_scope_url(&identifier) {
-                        scopes.push(H1Scope { url, program: program.to_string() });
-                    }
-                }
-            }
-        }
-        return Ok(scopes);
-    }
-
-    // All programs
-    loop {
-        let after = cursor.as_ref().map(|c| format!(r#", after:\"{}\""#, c)).unwrap_or_default();
-        let query = format!(
-            r#"{{"query":"query {{ teams(first:{page_size}{after}, secure_order_by:{{started_accepting_at:{{_direction:DESC}}}}, where:{{offers_bounties:{{_eq:true}}}}) {{ total_count pageInfo {{ hasNextPage endCursor }} edges {{ node {{ handle structured_scopes(first:50, archived:false) {{ edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }} }} }}"}}"#
-        );
-        let resp = client.post("https://hackerone.com/graphql", &query, "application/json").await?;
-        let body = resp.text().await?;
-        let v: serde_json::Value = serde_json::from_str(&body)?;
-
-        let teams = v.pointer("/data/teams").unwrap_or(&serde_json::Value::Null);
-        if let Some(edges) = teams.pointer("/edges").and_then(|e| e.as_array()) {
-            for edge in edges {
-                let handle = edge.pointer("/node/handle").and_then(|h| h.as_str()).unwrap_or("");
-                if let Some(scope_edges) = edge.pointer("/node/structured_scopes/edges").and_then(|e| e.as_array()) {
-                    for se in scope_edges {
-                        let node = &se["node"];
-                        let asset_type = node["asset_type"].as_str().unwrap_or("");
-                        let eligible = node["eligible_for_bounty"].as_bool().unwrap_or(false);
-                        let identifier = node["asset_identifier"].as_str().unwrap_or("").trim().to_string();
-
-                        if (asset_type == "URL" || asset_type == "API") && eligible {
-                            if let Some(url) = normalize_scope_url(&identifier) {
-                                if !scopes.iter().any(|s| s.url == url) {
-                                    scopes.push(H1Scope { url, program: handle.to_string() });
-                                }
-                            }
+                        if !scopes.iter().any(|s| s.url == url) {
+                            scopes.push(H1Scope {
+                                url,
+                                program: program.to_string(),
+                            });
                         }
                     }
                 }
             }
         }
 
-        let has_next = teams.pointer("/pageInfo/hasNextPage").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !has_next {
+        let has_next = conn
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let next_cursor = conn
+            .pointer("/pageInfo/endCursor")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if !has_next || next_cursor.is_none() {
             break;
         }
-        cursor = teams.pointer("/pageInfo/endCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+        cursor = next_cursor;
     }
 
     Ok(scopes)
+}
+
+/// True when `host` equals a scope host or is a subdomain of one.
+fn host_in_scope(host: &str, scope_hosts: &[String]) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    scope_hosts.iter().any(|scope| {
+        host == *scope || host.ends_with(&format!(".{scope}"))
+    })
 }
 
 fn normalize_scope_url(identifier: &str) -> Option<String> {
@@ -852,6 +927,15 @@ async fn run_bounty_pipeline(
     }
 
     let mut all_hosts: Vec<String> = direct_urls.clone();
+    // Strict allowlist: enumerated subdomains must belong to a scope host.
+    let scope_hosts: Vec<String> = scopes
+        .iter()
+        .filter_map(|s| {
+            url::Url::parse(&s.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        })
+        .collect();
     if !no_subs {
         let enumerator = recon::SubdomainEnumerator::new(client.clone(), true);
         for domain in &domains {
@@ -859,6 +943,9 @@ async fn run_bounty_pipeline(
                 Ok(subs) => {
                     writer.info(&format!("  {domain}: {} subs", subs.len()));
                     for s in subs {
+                        if !host_in_scope(&s.domain, &scope_hosts) {
+                            continue;
+                        }
                         if !all_hosts.contains(&s.domain) {
                             all_hosts.push(s.domain);
                         }

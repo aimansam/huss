@@ -1,1 +1,7 @@
 /target
+/results*.jsonl
+/results/
+/scan_errors.log
+/scan_output.json
+/targets.json
+/targets.txt
