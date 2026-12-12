@@ -1,4 +1,6 @@
 use anyhow::Result;
+
+use super::htmlctx;
 use url::Url;
 
 use crate::client::HttpClient;
@@ -141,8 +143,8 @@ fn is_signature_only_reflected(body: &str, sig: &str, payload: &str) -> bool {
     let payload_encoded = urlencoding::encode(payload).to_string();
     let payload_json = payload.replace('/', "\\/");
     for (idx, _) in body.match_indices(sig) {
-        let start = idx.saturating_sub(300);
-        let end = (idx + sig.len() + 300).min(body.len());
+        let start = htmlctx::floor_boundary(body, idx.saturating_sub(300));
+        let end = htmlctx::ceil_boundary(body, (idx + sig.len() + 300).min(body.len()));
         let context = &body[start..end];
         // Check if the payload URL (or encoded form) appears nearby
         let has_payload_nearby = context.contains(payload)

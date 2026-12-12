@@ -180,15 +180,29 @@ impl TakeoverChecker {
                                 }
                             }
 
+                            // CloudFront returns this exact 403 for deleted
+                            // distributions *and* for live distributions with
+                            // WAF/geo restrictions, so it is only a potential
+                            // takeover signal.
+                            let (finding_type, severity, note) = if fp.service == "CloudFront" {
+                                (
+                                    "subdomain-takeover-potential",
+                                    Severity::High,
+                                    " [potential: live distributions also return this 403; confirm the distribution ID is claimable]",
+                                )
+                            } else {
+                                ("subdomain-takeover", Severity::Critical, "")
+                            };
+
                             findings.push(Finding {
-                                finding_type: "subdomain-takeover".to_string(),
-                                severity: Severity::Critical,
+                                finding_type: finding_type.to_string(),
+                                severity,
                                 url: url.clone(),
                                 method: None,
                                 parameter: None,
                                 payload: Some(fp.service.to_string()),
                                 evidence: Some(format!(
-                                    "CNAME: {cname} — body: '{sig}'"
+                                    "CNAME: {cname} — body: '{sig}'{note}"
                                 )),
                                 status_code: Some(status),
                                 extra: None,

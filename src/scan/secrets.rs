@@ -94,14 +94,23 @@ impl SecretsScanner {
 
         let patterns = raw
             .into_iter()
-            .map(|(name, regex, is_high)| SecretPattern {
-                name: name.to_string(),
-                regex: regex.to_string(),
-                severity: if is_high {
-                    Severity::High
-                } else {
-                    Severity::Medium
-                },
+            .map(|(name, regex, is_high)| {
+                // Heuristic "key: value" patterns match public frontend config
+                // (analytics keys, Sentry DSNs, widget tokens) far more often
+                // than real secrets, so they are informational only.
+                let severity = match name {
+                    "Generic API Key"
+                    | "Generic Secret"
+                    | "Hardcoded Password"
+                    | "Connection String" => Severity::Info,
+                    _ if is_high => Severity::High,
+                    _ => Severity::Medium,
+                };
+                SecretPattern {
+                    name: name.to_string(),
+                    regex: regex.to_string(),
+                    severity,
+                }
             })
             .collect();
 
@@ -133,6 +142,12 @@ impl Scanner for SecretsScanner {
             return Ok(findings);
         }
 
+        // Secret matches in error/WAF/rate-limit bodies are almost always
+        // echoed request data or documentation, not leaks.
+        if !(200..300).contains(&status) {
+            return Ok(findings);
+        }
+
         for pattern in &self.patterns {
             let re = match Regex::new(&pattern.regex) {
                 Ok(r) => r,
@@ -143,16 +158,45 @@ impl Scanner for SecretsScanner {
                 let matched = cap.get(1).unwrap_or_else(|| cap.get(0).unwrap());
                 let value = matched.as_str();
 
+                // Reflective debug/error pages echo the request URL, which can
+                // make the URL itself look like a leaked secret.
+                if url.contains(value) {
+                    continue;
+                }
+
                 if is_false_positive(value) {
                     continue;
                 }
 
+                // Public frontend identifiers and DSNs are designed to be
+                // embedded in HTML/JS and are not secrets.
+                if matches!(
+                    pattern.name.as_str(),
+                    "Generic API Key"
+                        | "Generic Secret"
+                        | "Hardcoded Password"
+                        | "Connection String"
+                ) {
+                    if value.starts_with("http")
+                        || value.starts_with("client-")
+                        || value.starts_with("chat-")
+                        || !value.chars().any(|c| c.is_ascii_digit())
+                    {
+                        continue;
+                    }
+                    let ctx = context_window(&body, matched.start(), value.len(), 120)
+                        .to_lowercase();
+                    if ctx.contains("sentry.io")
+                        || ctx.contains("algolia")
+                        || ctx.contains("cardtoken")
+                    {
+                        continue;
+                    }
+                }
+
                 // Skip AWS keys that appear inside pre-signed S3 URLs
                 if pattern.name.contains("AWS") && value.starts_with("AKIA") {
-                    let pos = matched.start();
-                    let ctx_start = pos.saturating_sub(100);
-                    let ctx_end = (pos + value.len() + 100).min(body.len());
-                    let ctx = &body[ctx_start..ctx_end];
+                    let ctx = context_window(&body, matched.start(), value.len(), 100);
                     if ctx.contains("X-Amz-Credential") || ctx.contains("x-amz-credential")
                         || ctx.contains("X-Amz-Signature") || ctx.contains("aws4_request")
                     {
@@ -169,10 +213,8 @@ impl Scanner for SecretsScanner {
                     {
                         continue;
                     }
-                    let pos = matched.start();
-                    let ctx_start = pos.saturating_sub(200);
-                    let ctx_end = (pos + value.len() + 200).min(body.len());
-                    let ctx_lower = body[ctx_start..ctx_end].to_lowercase();
+                    let ctx_lower =
+                        context_window(&body, matched.start(), value.len(), 200).to_lowercase();
                     if ctx_lower.contains("example") || ctx_lower.contains("sample")
                         || ctx_lower.contains("code-block") || ctx_lower.contains("<code")
                         || ctx_lower.contains("authorization header")
@@ -223,6 +265,20 @@ impl Scanner for SecretsScanner {
 
         Ok(findings)
     }
+}
+
+/// Returns `body[pos - radius .. pos + len + radius]`, adjusted to UTF-8
+/// character boundaries so slicing can never panic.
+fn context_window(body: &str, pos: usize, len: usize, radius: usize) -> &str {
+    let mut start = pos.saturating_sub(radius).min(body.len());
+    while start > 0 && !body.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = pos.saturating_add(len).saturating_add(radius).min(body.len());
+    while end < body.len() && !body.is_char_boundary(end) {
+        end += 1;
+    }
+    &body[start..end]
 }
 
 fn redact(value: &str) -> String {
@@ -305,6 +361,7 @@ fn is_public_jwt(value: &str) -> bool {
         "public", "cdn", "static", "assets",
         "otel", "metrics", "consent", "onetrust", "cookie",
         "netlify", "deploy_id", "site_id", "vercel", "heroku",
+        "myshopify", "shopify", "buyer_flags", "storefront",
     ];
     for issuer in public_issuers {
         if p.contains(issuer) {
@@ -317,4 +374,29 @@ fn is_public_jwt(value: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_window_handles_multibyte_boundaries() {
+        let body = "秘密のトークン: AKIAIOSFODNN7EXAMPLE 終わり";
+        let pos = body.find("AKIA").unwrap();
+        let w = context_window(body, pos, 4, 100);
+        assert!(w.contains("AKIA"));
+    }
+
+    #[test]
+    fn shopify_buyer_jwt_is_public() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJodHRwczovL3Nob3BpZnkuY29tLzEyMyIsImJ1eWVyX2ZsYWdzIjpbXX0.sig";
+        assert!(is_public_jwt(jwt));
+    }
+
+    #[test]
+    fn ordinary_jwt_is_not_filtered() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInNjb3BlIjoiYWRtaW4ifQ.sig";
+        assert!(!is_public_jwt(jwt));
+    }
 }

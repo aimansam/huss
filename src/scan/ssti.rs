@@ -1,4 +1,6 @@
 use anyhow::Result;
+
+use super::htmlctx;
 use url::Url;
 
 use super::Scanner;
@@ -299,12 +301,15 @@ fn is_only_url_reflected(body: &str, expected: &str, _payload: &str) -> bool {
         let after_end = idx + expected.len();
         // Check: is there a %XX immediately before or after this occurrence?
         let has_pct_before = if *idx >= 3 {
-            let pre = &body[idx - 3..*idx];
+            let pre_start = htmlctx::floor_boundary(body, *idx - 3);
+            let pre = &body[pre_start..*idx];
             pre.starts_with('%') && pre[1..].chars().all(|c| c.is_ascii_hexdigit())
         } else {
             false
         };
-        let has_pct_after = if after_end + 3 <= body.len() {
+        let has_pct_after = if after_end + 3 <= body.len()
+            && body.is_char_boundary(after_end + 3)
+        {
             let post = &body[after_end..after_end + 3];
             post.starts_with('%') && post[1..].chars().all(|c| c.is_ascii_hexdigit())
         } else {
@@ -312,8 +317,8 @@ fn is_only_url_reflected(body: &str, expected: &str, _payload: &str) -> bool {
         };
         // Also check for partially-decoded URL context: surrounding text
         // still contains %XX sequences from the same payload reflection
-        let ctx_start = idx.saturating_sub(200);
-        let ctx_end = (after_end + 80).min(body.len());
+        let ctx_start = htmlctx::floor_boundary(body, idx.saturating_sub(200));
+        let ctx_end = htmlctx::ceil_boundary(body, (after_end + 80).min(body.len()));
         let ctx = &body[ctx_start..ctx_end];
         let in_payload_context = ctx.contains("%24%7B") || ctx.contains("%7D")
             || ctx.contains("%24") || ctx.contains("%7B");

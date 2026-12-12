@@ -2,6 +2,7 @@ use anyhow::Result;
 use regex::Regex;
 use url::Url;
 
+use super::htmlctx::{self, Actionable};
 use super::Scanner;
 use crate::client::HttpClient;
 use crate::output::{Finding, Severity};
@@ -342,7 +343,11 @@ async fn test_redirect_uri_bypass(
                     if status != 404 {
                         if let Some(loc) = resp.headers().get("location") {
                             if let Ok(v) = loc.to_str() {
-                                if v.contains("test.com") {
+                                let host = Url::parse(v)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                                    .unwrap_or_default();
+                                if host == "test.com" || host.ends_with(".test.com") {
                                     found = Some(candidate.to_string());
                                     break;
                                 }
@@ -373,10 +378,20 @@ async fn test_redirect_uri_bypass(
             let resp_headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
 
-            // Check if the redirect goes to evil.com
+            // Only an actual redirect (or an auto-submitting form) whose
+            // *destination host* is the attacker host is a bypass. A login page
+            // that echoes `redirect_uri` in a query string is not.
+            if status >= 400 {
+                continue;
+            }
             if let Some(loc) = resp_headers.get("location") {
                 if let Ok(v) = loc.to_str() {
-                    if v.contains("evil.com") && !v.contains("error") {
+                    let attacker_host = Url::parse(v)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                        .map(|h| h == "evil.com" || h.ends_with(".evil.com"))
+                        .unwrap_or(false);
+                    if attacker_host {
                         findings.push(Finding {
                             finding_type: "oauth-redirect-bypass".to_string(),
                             severity: Severity::Critical,
@@ -394,25 +409,7 @@ async fn test_redirect_uri_bypass(
                     }
                 }
             }
-
-            // Check if the body contains a form/link pointing to evil.com
-            if body.contains("evil.com") && !body.contains("error") && !body.contains("invalid") {
-                let body_lower = body.to_lowercase();
-                if body_lower.contains("action=") || body_lower.contains("href=") {
-                    findings.push(Finding {
-                        finding_type: "oauth-redirect-bypass".to_string(),
-                        severity: Severity::Critical,
-                        url: test_url,
-                        method: Some("GET".to_string()),
-                        parameter: Some(redirect_param.clone()),
-                        payload: Some(payload),
-                        evidence: Some("OAuth accepts attacker-controlled redirect_uri in page".to_string()),
-                        status_code: Some(status),
-                        extra: None,
-                    });
-                    return findings;
-                }
-            }
+            let _ = body;
         }
     }
 
@@ -544,42 +541,28 @@ async fn test_openid_config(client: &HttpClient, ep: &AuthEndpoint) -> Vec<Findi
 
             // Check for sensitive endpoints exposed in config
             if body_lower.contains("authorization_endpoint") && body_lower.contains("token_endpoint") {
-                // Check if registration endpoint is open (dynamic client registration)
+                // Dynamic client registration (RFC 7591) is a documented,
+                // intended feature of OIDC providers and MCP servers. Creating
+                // a client is not an account takeover, and POSTing to the
+                // target mutates state; report the advertised endpoint as an
+                // informational note only.
                 if body_lower.contains("registration_endpoint") {
                     let reg_re = Regex::new(r#""registration_endpoint"\s*:\s*"([^"]+)""#).unwrap();
                     if let Some(reg_cap) = reg_re.captures(&body) {
-                        let reg_url = &reg_cap[1];
-                        // Confirm: actually POST to the registration endpoint
-                        let test_redirect = "https://huss-test.invalid/callback";
-                        let reg_body = format!(
-                            r#"{{"redirect_uris":["{}"],"client_name":"huss-test"}}"#,
-                            test_redirect
-                        );
-                        let registered = if let Ok(reg_resp) = client.post(reg_url, &reg_body, "application/json").await {
-                            let rs = reg_resp.status().as_u16();
-                            if let Ok(rb) = reg_resp.text().await {
-                                // Must return client_id AND accept our attacker redirect_uri
-                                (rs == 200 || rs == 201) && rb.contains("client_id")
-                                    && rb.contains(test_redirect)
-                            } else { false }
-                        } else { false };
-                        if registered {
-                            findings.push(Finding {
-                                finding_type: "oauth-dynamic-registration".to_string(),
-                                severity: Severity::High,
-                                url: ep.url.clone(),
-                                method: Some("POST".to_string()),
-                                parameter: None,
-                                payload: Some(reg_url.to_string()),
-                                evidence: Some(
-                                    "OpenID registration_endpoint accepts client registration with \
-                                     arbitrary redirect_uri → attacker can create malicious OAuth client → ATO"
-                                        .to_string(),
-                                ),
-                                status_code: Some(status),
-                                extra: None,
-                            });
-                        }
+                        findings.push(Finding {
+                            finding_type: "oauth-dcr-advertised".to_string(),
+                            severity: Severity::Info,
+                            url: ep.url.clone(),
+                            method: Some("GET".to_string()),
+                            parameter: None,
+                            payload: Some(reg_cap[1].to_string()),
+                            evidence: Some(
+                                "registration_endpoint advertised (RFC 7591 dynamic client                                  registration). Expected behaviour for OIDC/MCP; not a                                  finding by itself. Verify manually only if clients can                                  register arbitrary redirect URIs *and* bypass consent."
+                                    .to_string(),
+                            ),
+                            status_code: Some(status),
+                            extra: None,
+                        });
                     }
                 }
 
@@ -669,54 +652,30 @@ async fn test_password_reset_poisoning(
 
     let evil_host = "evil.huss.test";
 
-    // Test Host header override on POST (password reset submission)
-    let headers = vec![("Host".to_string(), evil_host.to_string())];
-    if let Ok(resp) = client.get_with_headers(&ep.url, &headers).await {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-
-        // Skip redirects — generic host reflection, not password reset
-        if body.contains(evil_host) && status == 200 {
-            let body_lower = body.to_lowercase();
-            if body_lower.contains("href=") || body_lower.contains("action=") {
+    // A Host/X-Forwarded-Host value is only dangerous here when it becomes the
+    // form submission target. Canonical links and JS config echoed on the page
+    // (the usual reflection) do not affect reset emails.
+    for header_name in ["Host", "X-Forwarded-Host"] {
+        let headers = vec![(header_name.to_string(), evil_host.to_string())];
+        if let Ok(resp) = client.get_with_headers(&ep.url, &headers).await {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if status != 200 || !body.contains(evil_host) {
+                continue;
+            }
+            if let Some(Actionable::FormAction { .. }) =
+                htmlctx::actionable_reflection(&body, evil_host)
+            {
                 findings.push(Finding {
                     finding_type: "password-reset-poisoning".to_string(),
                     severity: Severity::Critical,
                     url: ep.url.clone(),
                     method: Some("GET".to_string()),
-                    parameter: Some("Host".to_string()),
+                    parameter: Some(header_name.to_string()),
                     payload: Some(evil_host.to_string()),
                     evidence: Some(format!(
-                        "Password reset page uses Host header in links — \
-                         attacker poisons reset email link → captures reset token → ATO"
+                        "{header_name} controls the password-reset form action; submitted credentials or reset tokens can be sent to the attacker host"
                     )),
-                    status_code: Some(status),
-                    extra: None,
-                });
-            }
-        }
-    }
-
-    // Test X-Forwarded-Host (some apps trust this for URL generation)
-    let headers = vec![("X-Forwarded-Host".to_string(), evil_host.to_string())];
-    if let Ok(resp) = client.get_with_headers(&ep.url, &headers).await {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-
-        if body.contains(evil_host) && status == 200 {
-            let body_lower = body.to_lowercase();
-            if body_lower.contains("href=") || body_lower.contains("action=") {
-                findings.push(Finding {
-                    finding_type: "password-reset-poisoning".to_string(),
-                    severity: Severity::Critical,
-                    url: ep.url.clone(),
-                    method: Some("GET".to_string()),
-                    parameter: Some("X-Forwarded-Host".to_string()),
-                    payload: Some(evil_host.to_string()),
-                    evidence: Some(
-                        "X-Forwarded-Host reflected in password reset links → ATO via reset token theft"
-                            .to_string(),
-                    ),
                     status_code: Some(status),
                     extra: None,
                 });

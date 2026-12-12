@@ -1,5 +1,7 @@
 use anyhow::Result;
+use url::Url;
 
+use super::htmlctx::{self, Actionable, Context};
 use super::Scanner;
 use crate::client::HttpClient;
 use crate::output::{Finding, Severity};
@@ -20,7 +22,6 @@ impl Scanner for HostHeaderScanner {
 
     async fn scan(&self, client: &HttpClient, url: &str) -> Result<Vec<Finding>> {
         let mut findings = Vec::new();
-
         let evil = "evil.huss.test";
 
         // Test Host header override
@@ -30,8 +31,7 @@ impl Scanner for HostHeaderScanner {
             let resp_headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
 
-            // Check if evil host reflected in actionable context (not just HTML comments or error pages)
-            if body.contains(evil) && status != 404 && status != 400 {
+            if status < 400 {
                 let body_lower = body.to_lowercase();
                 // Skip Bitly branded domain landing pages
                 if body_lower.contains("bitly") || body_lower.contains("branded-short-domains") {
@@ -41,7 +41,7 @@ impl Scanner for HostHeaderScanner {
                 if body_lower.contains("imgix.com") && body_lower.contains("utm_source") {
                     return Ok(findings);
                 }
-                // Skip WWW-Authenticate realm reflection (not exploitable for bounty)
+                // Skip WWW-Authenticate realm reflection (not exploitable)
                 if let Some(www_auth) = resp_headers.get("www-authenticate") {
                     if let Ok(v) = www_auth.to_str() {
                         if v.contains(evil) {
@@ -49,73 +49,30 @@ impl Scanner for HostHeaderScanner {
                         }
                     }
                 }
-                if let Some(context) = find_reflection_context(&body, evil) {
-                    findings.push(Finding {
-                        finding_type: "host-header-injection".to_string(),
-                        severity: Severity::High,
-                        url: url.to_string(),
-                        method: Some("GET".to_string()),
-                        parameter: Some("Host".to_string()),
-                        payload: Some(evil.to_string()),
-                        evidence: Some(format!("Host reflected in {context}")),
-                        status_code: Some(status),
-                        extra: None,
-                    });
+                if let Some(reflection) = classify_reflection(&body, evil) {
+                    findings.push(build_finding("Host", evil, url, status, &reflection));
                 }
             }
 
-            // Check if evil host in redirect location — only exploitable via cache poisoning
-            if let Some(loc) = resp_headers.get("location") {
-                if let Ok(v) = loc.to_str() {
-                    if v.contains(evil) {
-                        let v_lower = v.to_lowercase();
-                        let body_lower = body.to_lowercase();
-                        let is_waf = status >= 400
-                            || body_lower.contains("incapsula")
-                            || body_lower.contains("_incapsula_resource")
-                            || body_lower.contains("cf-browser-verification")
-                            || body_lower.contains("ddos-guard")
-                            || body_lower.contains("access denied")
-                            || body_lower.contains("waf_block")
-                            || v_lower.contains("incapsula")
-                            || v_lower.contains("captcha")
-                            || v_lower.contains("challenge")
-                            || v_lower.contains("block");
-
-                        let has_cdn = resp_headers.get("x-iinfo").is_some()
-                            || resp_headers.get("x-cdn").is_some()
-                            || resp_headers.iter().any(|(k, val)| {
-                                let ks = k.as_str().to_lowercase();
-                                let vs = val.to_str().unwrap_or("").to_lowercase();
-                                ks.contains("incap") || vs.contains("incapsula")
-                                    || ks == "cf-ray" || ks == "cf-cache-status"
-                            });
-
-                        if !is_waf && !has_cdn {
-                            // Verify cache poisoning: normal request should also get evil redirect
-                            let mut is_cached = false;
-                            if let Ok(verify) = client.get(url).await {
-                                if let Some(vloc) = verify.headers().get("location") {
-                                    if let Ok(vv) = vloc.to_str() {
-                                        if vv.contains(evil) {
-                                            is_cached = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if is_cached {
-                                findings.push(Finding {
-                                    finding_type: "host-header-cache-poison".to_string(),
-                                    severity: Severity::High,
-                                    url: url.to_string(),
-                                    method: Some("GET".to_string()),
-                                    parameter: Some("Host".to_string()),
-                                    payload: Some(evil.to_string()),
-                                    evidence: Some(format!("Cache poisoned redirect to attacker host: {v}")),
-                                    status_code: Some(status),
-                                    extra: None,
-                                });
-                            }
+            // A Host-controlled redirect is only interesting when the target
+            // host is exactly the attacker host and the redirect does not also
+            // happen without the header.
+            if status < 400 {
+                if let Some(loc) = resp_headers.get("location") {
+                    if let Ok(v) = loc.to_str() {
+                        let target_host = Url::parse(v)
+                            .ok()
+                            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+                        if target_host.as_deref() == Some(evil)
+                            && !is_waf(&body, v)
+                            && redirect_requires_header(client, url, evil).await
+                        {
+                            let reflection = Reflection {
+                                kind: ReflectionKind::Redirect,
+                                evidence: format!("Location header: {v}"),
+                                tag: "redirect".to_string(),
+                            };
+                            findings.push(build_finding("Host", evil, url, status, &reflection));
                         }
                     }
                 }
@@ -127,19 +84,15 @@ impl Scanner for HostHeaderScanner {
         if let Ok(resp) = client.get_with_headers(url, &headers).await {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            if body.contains(evil) && status != 404 && status != 400 {
-                if let Some(context) = find_reflection_context(&body, evil) {
-                    findings.push(Finding {
-                        finding_type: "host-header-injection".to_string(),
-                        severity: Severity::High,
-                        url: url.to_string(),
-                        method: Some("GET".to_string()),
-                        parameter: Some("X-Forwarded-Host".to_string()),
-                        payload: Some(evil.to_string()),
-                        evidence: Some(format!("X-Forwarded-Host reflected in {context}")),
-                        status_code: Some(status),
-                        extra: None,
-                    });
+            if status < 400 {
+                if let Some(reflection) = classify_reflection(&body, evil) {
+                    findings.push(build_finding(
+                        "X-Forwarded-Host",
+                        evil,
+                        url,
+                        status,
+                        &reflection,
+                    ));
                 }
             }
         }
@@ -168,7 +121,8 @@ impl Scanner for HostHeaderScanner {
                 let status = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 let body_len = body.len();
-                if status == 200 && (baseline_status == 403 || baseline_status == 401)
+                if status == 200
+                    && (baseline_status == 403 || baseline_status == 401)
                     && body_len > baseline_len
                 {
                     let size_diff = body_len - baseline_len;
@@ -187,10 +141,53 @@ impl Scanner for HostHeaderScanner {
                             let s = r.status().as_u16();
                             let _ = r.text().await;
                             s
-                        } else { 0 };
+                        } else {
+                            0
+                        };
                         if confirm_status != 200 {
                             continue; // bypass didn't hold — flaky server
                         }
+
+                        // Control request: a random IP / nonexistent path must
+                        // NOT bypass. Otherwise the origin ignores the header and
+                        // the 403→200 change came from something else.
+                        let is_ip_header =
+                            header_name.contains("Forwarded-For") || header_name == "X-Real-IP";
+                        let control_value = if is_ip_header {
+                            "203.0.113.7"
+                        } else {
+                            "/huss-nonexistent-control-path"
+                        };
+                        let control_headers =
+                            vec![(header_name.to_string(), control_value.to_string())];
+                        let control_status =
+                            if let Ok(r) = client.get_with_headers(url, &control_headers).await {
+                                let s = r.status().as_u16();
+                                let _ = r.text().await;
+                                s
+                            } else {
+                                0
+                            };
+                        if control_status == 200 {
+                            continue;
+                        }
+
+                        // Skip WAF/captcha interstitials that happen to be larger
+                        let body_lower = body.to_lowercase();
+                        if [
+                            "captcha",
+                            "cloudflare",
+                            "attention required",
+                            "access denied",
+                            "request blocked",
+                            "waf",
+                        ]
+                        .iter()
+                        .any(|s| body_lower.contains(s))
+                        {
+                            continue;
+                        }
+
                         findings.push(Finding {
                             finding_type: "access-bypass".to_string(),
                             severity: Severity::High,
@@ -199,7 +196,7 @@ impl Scanner for HostHeaderScanner {
                             parameter: Some(header_name.to_string()),
                             payload: Some("127.0.0.1".to_string()),
                             evidence: Some(format!(
-                                "Bypass {baseline_status} → {status} via {header_name}: 127.0.0.1 (body {baseline_len}→{body_len})"
+                                "Bypass {baseline_status} → {status} via {header_name}: 127.0.0.1 (body {baseline_len}→{body_len}); control {control_value} → {control_status}"
                             )),
                             status_code: Some(status),
                             extra: None,
@@ -209,51 +206,209 @@ impl Scanner for HostHeaderScanner {
             }
         }
 
+
         Ok(findings)
     }
 }
 
-fn find_reflection_context(body: &str, marker: &str) -> Option<String> {
-    let lower = body.to_lowercase();
-    let marker_lower = marker.to_lowercase();
+fn build_finding(param: &str, evil: &str, url: &str, status: u16, r: &Reflection) -> Finding {
+    let (severity, finding_type, note) = severity_for(r, url);
+    Finding {
+        finding_type: finding_type.to_string(),
+        severity,
+        url: url.to_string(),
+        method: Some("GET".to_string()),
+        parameter: Some(param.to_string()),
+        payload: Some(evil.to_string()),
+        evidence: Some(format!("{param} reflected in {} ({note})", r.evidence)),
+        status_code: Some(status),
+        extra: None,
+    }
+}
 
-    for (idx, _) in lower.match_indices(&marker_lower) {
-        let before = &body[..idx];
-        let after_start = (idx + marker.len()).min(body.len());
-        let after = &body[after_start..];
-
-        // Skip if inside an HTML comment
-        if let Some(comment_start) = before.rfind("<!--") {
-            if !before[comment_start..].contains("-->") {
-                continue;
-            }
-        }
-
-        // Check actionable contexts
-        // In an href or src attribute
-        let before_100 = &before[before.len().saturating_sub(100)..];
-        let before_lower = before_100.to_lowercase();
-        if before_lower.contains("href=") || before_lower.contains("src=") || before_lower.contains("action=") {
-            return Some("link/form attribute (password reset poisoning)".to_string());
-        }
-        // In a meta tag
-        if before_lower.contains("<meta") && !before_lower.contains('>') {
-            return Some("meta tag".to_string());
-        }
-        // In a script tag
-        if let Some(script_start) = before_lower.rfind("<script") {
-            if !before_lower[script_start..].contains("</script") {
-                return Some("script context".to_string());
-            }
-        }
-        // In a form
-        if before_lower.contains("<form") {
-            let after_100 = &after[..100.min(after.len())].to_lowercase();
-            if after_100.contains("</form") || after_100.contains("input") {
-                return Some("form action".to_string());
+/// The redirect must be caused by the injected header: a normal request must
+/// not already redirect to the same host.
+async fn redirect_requires_header(client: &HttpClient, url: &str, evil: &str) -> bool {
+    if let Ok(verify) = client.get(url).await {
+        if let Some(loc) = verify.headers().get("location") {
+            if let Ok(v) = loc.to_str() {
+                if v.contains(evil) {
+                    return false;
+                }
             }
         }
     }
-    // All reflections were in non-exploitable contexts (comments, etc)
+    true
+}
+
+fn is_waf(body: &str, location: &str) -> bool {
+    let body = body.to_lowercase();
+    let location = location.to_lowercase();
+    body.contains("incapsula")
+        || body.contains("_incapsula_resource")
+        || body.contains("cf-browser-verification")
+        || body.contains("ddos-guard")
+        || body.contains("access denied")
+        || body.contains("waf_block")
+        || location.contains("captcha")
+        || location.contains("challenge")
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReflectionKind {
+    FormAction,
+    UrlAttribute,
+    Redirect,
+    Script,
+}
+
+struct Reflection {
+    kind: ReflectionKind,
+    evidence: String,
+    tag: String,
+}
+
+/// Finds the first actionable reflection of `marker` in `body`.
+///
+/// `meta`/`link` tags are ignored: canonical URLs, `og:url`, `dns-prefetch`
+/// and similar metadata routinely embed the request Host without any security
+/// impact.
+fn classify_reflection(body: &str, marker: &str) -> Option<Reflection> {
+    match htmlctx::actionable_reflection(body, marker) {
+        Some(Actionable::FormAction { tag }) => {
+            return Some(Reflection {
+                kind: ReflectionKind::FormAction,
+                evidence: "form action".to_string(),
+                tag,
+            });
+        }
+        Some(Actionable::AbsoluteUrl { tag, attribute }) => {
+            return Some(Reflection {
+                kind: ReflectionKind::UrlAttribute,
+                evidence: format!("<{tag} {attribute}>"),
+                tag,
+            });
+        }
+        None => {}
+    }
+
+    // Inline-script reflection is reported as low severity only.
+    for (idx, _) in body.match_indices(marker) {
+        if let Context::Script { .. } = htmlctx::context_at(body, idx) {
+            return Some(Reflection {
+                kind: ReflectionKind::Script,
+                evidence: "inline script".to_string(),
+                tag: "script".to_string(),
+            });
+        }
+    }
     None
 }
+
+fn severity_for(r: &Reflection, url: &str) -> (Severity, &'static str, &'static str) {
+    let path = Url::parse(url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    let account_flow = [
+        "reset", "forgot", "recover", "verify", "invite", "signup", "register", "login",
+        "account", "password", "oauth", "mfa",
+    ]
+    .iter()
+    .any(|p| path.contains(p));
+
+    match r.kind {
+        ReflectionKind::FormAction if account_flow => (
+            Severity::High,
+            "host-header-injection",
+            "credentials may be submitted to an attacker-controlled host",
+        ),
+        ReflectionKind::FormAction => (
+            Severity::Medium,
+            "host-header-injection",
+            "form action built from the Host header; verify impact",
+        ),
+        ReflectionKind::UrlAttribute if r.tag == "script" || r.tag == "iframe" => (
+            Severity::High,
+            "host-header-injection",
+            "active content loaded from an attacker-controlled host",
+        ),
+        ReflectionKind::UrlAttribute if account_flow => (
+            Severity::Medium,
+            "host-header-injection",
+            "account-flow link built from the Host header; verify password-reset poisoning",
+        ),
+        ReflectionKind::UrlAttribute => (
+            Severity::Low,
+            "host-header-injection",
+            "absolute link built from the Host header; verify manually",
+        ),
+        ReflectionKind::Redirect if account_flow => (
+            Severity::High,
+            "host-header-redirect",
+            "redirect target controlled by the Host header on an account flow",
+        ),
+        ReflectionKind::Redirect => (
+            Severity::Medium,
+            "host-header-redirect",
+            "redirect target controlled by the Host header",
+        ),
+        ReflectionKind::Script => (
+            Severity::Low,
+            "host-header-injection",
+            "reflected inside inline script; verify quoting manually",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_meta_is_ignored() {
+        let body = r#"<link rel="canonical" href="https://evil.huss.test/page">"#;
+        assert!(classify_reflection(body, "evil.huss.test").is_none());
+    }
+
+    #[test]
+    fn og_url_meta_is_ignored() {
+        let body = r#"<meta property="og:url" content="https://evil.huss.test/page">"#;
+        assert!(classify_reflection(body, "evil.huss.test").is_none());
+    }
+
+    #[test]
+    fn form_action_is_flagged() {
+        let body = r#"<form action="https://evil.huss.test/reset" method="post">"#;
+        let r = classify_reflection(body, "evil.huss.test").expect("flag");
+        assert_eq!(r.kind, ReflectionKind::FormAction);
+    }
+
+    #[test]
+    fn query_string_link_is_ignored() {
+        let body = r#"<a href="/search?q=evil.huss.test">next</a>"#;
+        assert!(classify_reflection(body, "evil.huss.test").is_none());
+    }
+
+    #[test]
+    fn relative_link_is_ignored() {
+        let body = r#"<a href="/evil.huss.test">next</a>"#;
+        assert!(classify_reflection(body, "evil.huss.test").is_none());
+    }
+
+    #[test]
+    fn absolute_link_is_flagged() {
+        let body = r#"<a href="https://evil.huss.test/login">login</a>"#;
+        let r = classify_reflection(body, "evil.huss.test").expect("flag");
+        assert_eq!(r.kind, ReflectionKind::UrlAttribute);
+    }
+
+    #[test]
+    fn account_flow_link_is_medium() {
+        let body = r#"<a href="https://evil.huss.test">reset</a>"#;
+        let r = classify_reflection(body, "evil.huss.test").expect("flag");
+        let (sev, _, _) = severity_for(&r, "https://example.com/account/reset");
+        assert_eq!(sev, Severity::Medium);
+    }
+}
+

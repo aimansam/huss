@@ -52,10 +52,17 @@ impl Scanner for XssScanner {
             .collect();
 
         // Fetch two baselines to gauge response stability
-        let baseline1 = match client.get(url).await {
-            Ok(r) => r.text().await.unwrap_or_default(),
+        let baseline1_resp = match client.get(url).await {
+            Ok(r) => r,
             Err(_) => return Ok(findings),
         };
+        let content_type = baseline1_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let baseline1 = baseline1_resp.text().await.unwrap_or_default();
         let baseline2 = match client.get(url).await {
             Ok(r) => r.text().await.unwrap_or_default(),
             Err(_) => baseline1.clone(),
@@ -65,8 +72,16 @@ impl Scanner for XssScanner {
         if baseline1.len() < 500 || baseline2.len() < 500 {
             return Ok(findings);
         }
-        let baseline_variance = (baseline1.len() as i64 - baseline2.len() as i64).abs();
         let baseline = baseline1;
+
+        // Reflected markup only executes in markup documents; JSON/plain-text
+        // responses cannot trigger XSS even when the value is echoed verbatim.
+        if !content_type.is_empty()
+            && !content_type.contains("html")
+            && !content_type.contains("xml")
+        {
+            return Ok(findings);
+        }
 
         // Phase 1: Check for reflection
         for &param_name in &unique_params {
@@ -137,180 +152,170 @@ impl Scanner for XssScanner {
     }
 }
 
+/// Returns true when `payload` appears at least once in an executable context.
 fn is_in_html_context(body: &str, payload: &str) -> bool {
+    let lower_payload = payload.to_ascii_lowercase();
     for (idx, _) in body.match_indices(payload) {
-        let before = &body[..idx];
-        let after_start = (idx + payload.len()).min(body.len());
-
-        // Skip if inside an HTML comment
-        if let Some(comment_start) = before.rfind("<!--") {
-            if !before[comment_start..].contains("-->") {
-                continue;
-            }
-        }
-
-        let before_lower_full = before.to_lowercase();
-
-        // Skip if inside <title> tag — not executable
-        {
-            let last_open = before_lower_full.rfind("<title");
-            let last_close = before_lower_full.rfind("</title");
-            if matches!((last_open, last_close), (Some(o), Some(c)) if o > c)
-                || matches!((last_open, last_close), (Some(_), None))
-            {
-                continue;
-            }
-        }
-
-        // Skip if inside <textarea> — not executable
-        {
-            let last_open = before_lower_full.rfind("<textarea");
-            let last_close = before_lower_full.rfind("</textarea");
-            if matches!((last_open, last_close), (Some(o), Some(c)) if o > c)
-                || matches!((last_open, last_close), (Some(_), None))
-            {
-                continue;
-            }
-        }
-
-        // Skip if inside a <meta> tag — not executable
-        {
-            let last_lt = before_lower_full.rfind('<');
-            if let Some(lt) = last_lt {
-                let tag_start = &before_lower_full[lt..];
-                if tag_start.starts_with("<meta ")
-                    && !before_lower_full[lt..].contains('>')
-                {
-                    continue;
-                }
-            }
-        }
-
-        // Check if inside a <script> tag
-        let in_script = {
-            let last_open = before_lower_full.rfind("<script");
-            let last_close = before_lower_full.rfind("</script");
-            match (last_open, last_close) {
-                (Some(o), Some(c)) => o > c,
-                (Some(_), None) => true,
-                _ => false,
-            }
-        };
-
-        // Skip if inside <script type="application/ld+json"> — JSON, not JS
-        if in_script {
-            if let Some(script_pos) = before_lower_full.rfind("<script") {
-                let script_tag = &before_lower_full[script_pos..];
-                if let Some(gt) = script_tag.find('>') {
-                    let tag = &script_tag[..gt];
-                    if tag.contains("application/ld+json") || tag.contains("application/json") {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if in_script {
-            // Inside a script tag — check if we're in a JSON string context
-            // where quotes are escaped (meaning we can't break out)
-            // Look for the quote before the payload
-            let near_before = &before[before.len().saturating_sub(10)..];
-            let near_after = &body[after_start..after_start.saturating_add(10).min(body.len())];
-
-            // If surrounded by JSON-style escaped quotes or regular quotes
-            let in_json_string = (near_before.ends_with("\":\"") || near_before.ends_with("\\\"")
-                || near_before.ends_with('"'))
-                && (near_after.starts_with('"') || near_after.starts_with("\\\"")
-                || near_after.starts_with("\"}"));
-
-            if in_json_string {
-                // Check if our breakout chars (", <, >) would be escaped
-                // Test: does a quote in the payload get escaped?
-                if !payload.contains('"') && !payload.contains('<') && !payload.contains('>') {
-                    // Simple payload like javascript:alert(1) — no breakout possible
-                    // from a JSON string context
-                    continue;
-                }
-                // If payload has quotes, check if they were escaped in the body
-                if payload.contains('"') {
-                    let escaped_payload = payload.replace('"', "\\\"");
-                    if body[idx.saturating_sub(5)..after_start.saturating_add(5).min(body.len())]
-                        .contains(&escaped_payload)
-                    {
-                        continue; // Quotes are escaped, can't break out
-                    }
-                }
-            }
-
-            // Inside script but NOT in escaped JSON string — could be exploitable
-            // Only if the payload contains actual JS-dangerous content
-            if payload.contains('<') || payload.contains("</script") {
-                return true;
-            }
-            // For payloads like '-alert(1)-' that could break JS string context
-            if payload.contains('\'') || payload.contains('"') {
-                // Check if quotes are escaped
-                let escaped_single = payload.replace('\'', "\\'");
-                let escaped_double = payload.replace('"', "\\\"");
-                let chunk = &body[idx.saturating_sub(2)..after_start.saturating_add(2).min(body.len())];
-                if chunk.contains(&escaped_single) || chunk.contains(&escaped_double) {
-                    continue; // Escaped, can't break out
-                }
-                return true; // Unescaped quotes in script = exploitable
-            }
-            continue; // In script but no breakout vector
-        }
-
-        // Not in script — check HTML context
-        let before_200 = &before[before.len().saturating_sub(200)..];
-        let before_lower = before_200.to_lowercase();
-
-        // javascript: payloads only execute in href=/src=/action= attributes,
-        // not in raw HTML text, title, meta, etc.
-        if payload.starts_with("javascript:") {
-            let last_gt = before_lower.rfind('>').unwrap_or(0);
-            let tag_region = &before_lower[last_gt..];
-            let in_link_attr = tag_region.contains("href=")
-                || tag_region.contains("src=")
-                || tag_region.contains("action=");
-            if !in_link_attr {
-                continue;
-            }
+        if is_executable_reflection(body, idx, payload, &lower_payload) {
             return true;
         }
+    }
+    false
+}
 
-        // If inside a non-executable attribute (data-*, value=, class=, etc.)
-        let last_gt = before_lower.rfind('>').unwrap_or(0);
-        let tag_region = &before_lower[last_gt..];
-        let in_safe_attr = tag_region.contains("data-")
-            || tag_region.contains("value=")
-            || tag_region.contains("class=")
-            || tag_region.contains("placeholder=")
-            || tag_region.contains("title=")
-            || tag_region.contains("alt=")
-            || tag_region.contains("name=")
-            || tag_region.contains("id=")
-            || tag_region.contains("content=");
-        if in_safe_attr && !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
+fn is_executable_reflection(body: &str, idx: usize, payload: &str, lower_payload: &str) -> bool {
+    use super::htmlctx::{self, Context, ScriptKind};
+
+    match htmlctx::context_at(body, idx) {
+        Context::Text => lower_payload.contains('<'),
+        Context::Attribute {
+            name,
+            value_prefix,
+            quote,
+            ..
+        } => {
+            if name.starts_with("on") && name.len() >= 5 {
+                // Event handler: the payload is JavaScript source. HTML-bearing
+                // payloads only execute if they can also break out of the
+                // attribute; otherwise only a literal `javascript:` expression
+                // is safe to claim.
+                if attribute_breakout_possible(payload, quote)
+                    && (lower_payload.contains('<')
+                        || lower_payload.contains("onerror=")
+                        || lower_payload.contains("onload=")
+                        || lower_payload.contains("ontoggle="))
+                {
+                    return true;
+                }
+                return lower_payload.starts_with("javascript:") && payload.contains('(');
+            }
+            let is_url_attr = matches!(
+                name.as_str(),
+                "href" | "src" | "action" | "formaction" | "xlink:href" | "data" | "srcdoc"
+            );
+            if lower_payload.starts_with("javascript:") {
+                // The scheme is only executed when it starts the attribute
+                // value; embedded in a path/query it is just a URL string.
+                return is_url_attr && value_prefix.trim().is_empty();
+            }
+            if name == "srcdoc" {
+                return lower_payload.contains('<');
+            }
+            if !attribute_breakout_possible(payload, quote) {
+                return false;
+            }
+            lower_payload.contains('<')
+                || lower_payload.contains("onerror=")
+                || lower_payload.contains("onload=")
+                || lower_payload.contains("ontoggle=")
+                || lower_payload.contains("onfocus=")
+                || lower_payload.contains("onmouseover=")
+        }
+        Context::Script { kind, text_prefix } => {
+            let closes_and_reopens = lower_payload.contains("</script><script")
+                || lower_payload.contains("</script ><script");
+            if kind == ScriptKind::Json {
+                // JSON script bodies are inert; only closing the element and
+                // opening a fresh script element can execute.
+                return closes_and_reopens;
+            }
+            if closes_and_reopens {
+                return true;
+            }
+            script_string_breakout(&text_prefix, payload)
+        }
+        Context::Comment | Context::Rcdata | Context::Style | Context::Tag => false,
+    }
+}
+
+/// Can the payload terminate the attribute value and inject markup?
+fn attribute_breakout_possible(payload: &str, quote: Option<char>) -> bool {
+    match quote {
+        // HTML does not use backslash escaping, so a raw quote ends the value.
+        Some(q) => payload.contains(q),
+        None => payload.contains('>') || payload.contains('"') || payload.contains('\''),
+    }
+}
+
+/// True when the payload can terminate the JavaScript string enclosing it.
+fn script_string_breakout(text_prefix: &str, payload: &str) -> bool {
+    let mut delimiter: Option<char> = None;
+    let mut escaped = false;
+    for c in text_prefix.chars() {
+        if escaped {
+            escaped = false;
             continue;
         }
-
-        // If inside an href/src/action URL attribute
-        if let Some(attr_pos) = before_lower.rfind("href=") {
-            let attr_chunk = &before_200[attr_pos..];
-            let quote_count = attr_chunk.chars().filter(|c| *c == '"' || *c == '\'').count();
-            if quote_count % 2 == 1 {
-                // Inside an href attribute
-                if !payload.contains('"') && !payload.contains('\'') && !payload.contains('>') {
-                    continue;
+        match delimiter {
+            Some(q) => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    delimiter = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' || c == '`' {
+                    delimiter = Some(c);
                 }
             }
         }
-
-        // Found in a regular HTML context — exploitable
-        return true;
     }
-    false
+    match delimiter {
+        Some(q) => payload.contains(q),
+        // Raw JS code (not inside a string): only report payloads that are
+        // syntactically expression-like, not markup.
+        None => !payload.starts_with('<') && payload.contains('('),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn javascript_scheme_in_query_is_not_xss() {
+        let body = r#"<a href="/search?q=javascript:alert(1)">go</a>"#;
+        assert!(!is_in_html_context(body, "javascript:alert(1)"));
+    }
+
+    #[test]
+    fn javascript_scheme_as_attribute_value_is_xss() {
+        let body = r#"<a href="javascript:alert(1)">go</a>"#;
+        assert!(is_in_html_context(body, "javascript:alert(1)"));
+    }
+
+    #[test]
+    fn script_payload_in_plain_text_is_xss() {
+        let body = "<div>hello <script>alert(1)</script></div>";
+        assert!(is_in_html_context(body, "<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn script_payload_inside_json_ld_is_inert() {
+        let body = r#"<script type="application/ld+json">{"q":"<script>alert(1)</script>"}</script>"#;
+        assert!(!is_in_html_context(body, "<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn quote_breakout_in_value_attribute_is_xss() {
+        let body = r#"<input value=""><script>alert(1)</script>">"#;
+        assert!(is_in_html_context(body, "\"><script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn encoded_text_reflection_is_not_xss() {
+        let body = "<p>you searched for: '-alert(1)-'</p>";
+        assert!(!is_in_html_context(body, "'-alert(1)-'"));
+    }
+
+    #[test]
+    fn js_string_breakout_requires_matching_quote() {
+        let body = r#"<script>var q = "'-alert(1)-'";</script>"#;
+        assert!(!is_in_html_context(body, "'-alert(1)-'"));
+        let body2 = r#"<script>var q = ''-alert(1)-'';</script>"#;
+        assert!(is_in_html_context(body2, "'-alert(1)-'"));
+    }
 }
 
 fn replace_param(url: &str, param: &str, value: &str) -> String {
