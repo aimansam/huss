@@ -752,6 +752,12 @@ async fn fetch_h1_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Sco
     fetch_h1_program_scopes(client, program).await
 }
 
+/// GraphQL documents. Placeholders are substituted with `str::replace`
+/// rather than `format!` so the JSON payload can be produced by
+/// `serde_json` without hand-escaping quotes or braces.
+const H1_SCOPES_QUERY: &str = r#"query { team(handle:"__PROGRAM__") { structured_scopes(first:100__AFTER__, archived:false) { pageInfo { hasNextPage endCursor } edges { node { asset_identifier asset_type eligible_for_bounty } } } } }"#;
+const H1_TEAMS_QUERY: &str = r#"query { teams(first:100__AFTER__, secure_order_by:{started_accepting_at:{_direction:DESC}}, where:{offers_bounties:{_eq:true}}) { pageInfo { hasNextPage endCursor } edges { node { handle } } } }"#;
+
 /// Fetches every in-scope URL for one program, following the
 /// `structured_scopes` pagination cursor instead of silently capping at the
 /// first page.
@@ -762,16 +768,25 @@ async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<V
     loop {
         let after = cursor
             .as_ref()
-            .map(|c| format!(r#", after:"{}""#, c))
+            .map(|c| format!(r#", after:"{c}""#))
             .unwrap_or_default();
-        let query = format!(
-            r#"{{"query":"query {{ team(handle:"{program}") {{ structured_scopes(first:100{after}, archived:false) {{ pageInfo {{ hasNextPage endCursor }} edges {{ node {{ asset_identifier asset_type eligible_for_bounty }} }} }} }} }}"}}"#
-        );
+        let gql = H1_SCOPES_QUERY
+            .replace("__PROGRAM__", program)
+            .replace("__AFTER__", &after);
+        let body = serde_json::json!({ "query": gql }).to_string();
         let resp = client
-            .post("https://hackerone.com/graphql", &query, "application/json")
+            .post("https://hackerone.com/graphql", &body, "application/json")
             .await?;
-        let body = resp.text().await?;
-        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let text = resp.text().await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+
+        if v.pointer("/data/team").map_or(true, |t| t.is_null()) {
+            let detail = v
+                .get("errors")
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| text.chars().take(300).collect());
+            anyhow::bail!("HackerOne returned no team data for '{program}': {detail}");
+        }
 
         let conn = v
             .pointer("/data/team/structured_scopes")
@@ -828,8 +843,8 @@ fn host_in_scope(host: &str, scope_hosts: &[String]) -> bool {
 fn normalize_scope_url(identifier: &str) -> Option<String> {
     if identifier.starts_with("http") {
         if let Ok(parsed) = url::Url::parse(identifier) {
-            if parsed.host_str().is_some() {
-                return Some(format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap()));
+            if let Some(host) = parsed.host_str() {
+                return Some(format!("{}://{}", parsed.scheme(), host));
             }
         }
     } else if identifier.starts_with("*.") {
@@ -846,16 +861,27 @@ fn normalize_scope_url(identifier: &str) -> Option<String> {
 async fn fetch_h1_handles(client: &HttpClient) -> Result<Vec<String>> {
     let mut handles = Vec::new();
     let mut cursor: Option<String> = None;
-    let page_size = 100;
 
     loop {
-        let after = cursor.as_ref().map(|c| format!(r#", after:\"{}\""#, c)).unwrap_or_default();
-        let query = format!(
-            r#"{{"query":"query {{ teams(first:{page_size}{after}, secure_order_by:{{started_accepting_at:{{_direction:DESC}}}}, where:{{offers_bounties:{{_eq:true}}}}) {{ pageInfo {{ hasNextPage endCursor }} edges {{ node {{ handle }} }} }} }}"}}"#
-        );
-        let resp = client.post("https://hackerone.com/graphql", &query, "application/json").await?;
-        let body = resp.text().await?;
-        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let after = cursor
+            .as_ref()
+            .map(|c| format!(r#", after:"{c}""#))
+            .unwrap_or_default();
+        let gql = H1_TEAMS_QUERY.replace("__AFTER__", &after);
+        let body = serde_json::json!({ "query": gql }).to_string();
+        let resp = client
+            .post("https://hackerone.com/graphql", &body, "application/json")
+            .await?;
+        let text = resp.text().await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+
+        if v.pointer("/data/teams").map_or(true, |t| t.is_null()) {
+            let detail = v
+                .get("errors")
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| text.chars().take(300).collect());
+            anyhow::bail!("HackerOne returned no teams: {detail}");
+        }
 
         let teams = v.pointer("/data/teams").unwrap_or(&serde_json::Value::Null);
         if let Some(edges) = teams.pointer("/edges").and_then(|e| e.as_array()) {
@@ -866,11 +892,17 @@ async fn fetch_h1_handles(client: &HttpClient) -> Result<Vec<String>> {
             }
         }
 
-        let has_next = teams.pointer("/pageInfo/hasNextPage").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_next = teams
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if !has_next {
             break;
         }
-        cursor = teams.pointer("/pageInfo/endCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+        cursor = teams
+            .pointer("/pageInfo/endCursor")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
     }
 
     Ok(handles)
@@ -1004,4 +1036,36 @@ async fn run_bounty_pipeline(
     engine.scan_urls(scan_targets).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod h1_graphql_tests {
+    use super::*;
+
+    fn body_for(gql: &str) -> serde_json::Value {
+        let body = serde_json::json!({ "query": gql }).to_string();
+        serde_json::from_str(&body).expect("GraphQL body must be valid JSON")
+    }
+
+    #[test]
+    fn scope_query_serializes_handle_without_breaking_json() {
+        let gql = H1_SCOPES_QUERY
+            .replace("__PROGRAM__", "airtable")
+            .replace("__AFTER__", "");
+        let v = body_for(&gql);
+        let q = v["query"].as_str().unwrap();
+        assert!(q.contains(r#"team(handle:"airtable")"#));
+        assert!(q.contains("structured_scopes(first:100, archived:false)"));
+        assert_eq!(q.matches('{').count(), q.matches('}').count());
+    }
+
+    #[test]
+    fn teams_query_includes_pagination_cursor() {
+        let gql = H1_TEAMS_QUERY.replace("__AFTER__", r#", after:"MTAw""#);
+        let v = body_for(&gql);
+        let q = v["query"].as_str().unwrap();
+        assert!(q.contains(r#"after:"MTAw""#));
+        assert!(q.contains("offers_bounties:{_eq:true}"));
+        assert_eq!(q.matches('{').count(), q.matches('}').count());
+    }
 }
