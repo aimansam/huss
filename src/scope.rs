@@ -303,7 +303,7 @@ impl ScopeSet {
             let HostPattern::Wildcard(suffix) = &scope.host else {
                 continue;
             };
-            if self.suffix_fully_denied(suffix) {
+            if self.suffix_fully_denied(suffix, &scope.path) {
                 continue;
             }
             let (path, path_is_prefix) = match &scope.path {
@@ -359,16 +359,36 @@ impl ScopeSet {
 
     /// A deny wildcard that covers the whole enumeration root. An exact deny
     /// host only blocks the apex, not the subdomains we would enumerate.
-    fn suffix_fully_denied(&self, suffix: &str) -> bool {
+    fn suffix_fully_denied(&self, suffix: &str, allowed_path: &PathRule) -> bool {
         self.deny
             .iter()
             .chain(self.exclude_no_bounty.iter())
             .any(|denied| match &denied.host {
                 HostPattern::Wildcard(denied_suffix) => {
-                    suffix == denied_suffix || suffix.ends_with(&format!(".{denied_suffix}"))
+                    let host_covers =
+                        suffix == denied_suffix || suffix.ends_with(&format!(".{denied_suffix}"));
+                    host_covers && path_covers(&denied.path, allowed_path)
                 }
                 HostPattern::Exact(_) => false,
             })
+    }
+}
+
+/// True when every path granted by `allowed` is also blocked by `denied`.
+fn path_covers(denied: &PathRule, allowed: &PathRule) -> bool {
+    match denied {
+        PathRule::Any => true,
+        PathRule::Exact(denied_path) => match allowed {
+            PathRule::Exact(allowed_path) => denied_path == allowed_path,
+            _ => false,
+        },
+        PathRule::Prefix(denied_prefix) => match allowed {
+            PathRule::Any => false,
+            PathRule::Exact(allowed_path) | PathRule::Prefix(allowed_path) => {
+                allowed_path == denied_prefix
+                    || allowed_path.starts_with(&format!("{denied_prefix}/"))
+            }
+        },
     }
 }
 
@@ -555,14 +575,6 @@ fn parse_path(raw: &str) -> Result<PathRule, String> {
             PathRule::Prefix(prefix)
         });
     }
-    if let Some(prefix) = path.strip_suffix('*') {
-        let prefix = normalize_path(prefix.trim_end_matches('/'));
-        return Ok(if prefix == "/" {
-            PathRule::Any
-        } else {
-            PathRule::Prefix(prefix)
-        });
-    }
     if path.contains('*') {
         return Err("wildcards are only supported as a trailing /*".to_string());
     }
@@ -668,6 +680,14 @@ mod tests {
         assert!(!scopes.allows("https://example.com/"));
         assert!(!scopes.allows("https://example.com/api/users"));
         assert!(!scopes.allows("https://example.com/apix"));
+    }
+
+    #[test]
+    fn non_slash_path_wildcard_is_unsupported() {
+        let scopes = set(&[("URL", "https://example.com/api*")]);
+        assert_eq!(scopes.stats().unsupported, 1);
+        assert_eq!(scopes.stats().allow_web, 0);
+        assert!(!scopes.allows("https://example.com/api"));
     }
 
     #[test]
@@ -835,6 +855,28 @@ mod tests {
         let entries = vec![
             entry("WILDCARD", "*.example.com"),
             denied("WILDCARD", "*.example.com"),
+        ];
+        let scopes = ScopeSet::from_entries(&entries);
+        assert!(scopes.enumeration_roots().is_empty());
+        assert!(scopes.stats().zero_seeds);
+    }
+
+    #[test]
+    fn path_scoped_deny_does_not_drop_the_whole_wildcard_root() {
+        let entries = vec![
+            entry("WILDCARD", "*.example.com"),
+            denied("WILDCARD", "*.example.com/admin/*"),
+        ];
+        let roots = ScopeSet::from_entries(&entries).enumeration_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, None);
+    }
+
+    #[test]
+    fn path_scoped_deny_drops_a_fully_covered_root() {
+        let entries = vec![
+            entry("WILDCARD", "*.example.com/admin/*"),
+            denied("WILDCARD", "*.example.com/admin/*"),
         ];
         let scopes = ScopeSet::from_entries(&entries);
         assert!(scopes.enumeration_roots().is_empty());
