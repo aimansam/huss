@@ -5,7 +5,9 @@ mod output;
 mod recon;
 mod report;
 mod scan;
+mod scope;
 
+use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use client::{HttpClient, HttpOptions};
 use output::OutputWriter;
+use scope::{ScopeEntry, ScopeSet};
 
 const BANNER: &str = r#"
    __ __
@@ -189,6 +192,14 @@ enum Commands {
         /// Skip subdomain enumeration, scan scope domains directly
         #[arg(long)]
         no_subs: bool,
+
+        /// Only fetch and classify scopes; never sends traffic to program targets
+        #[arg(long)]
+        plan_only: bool,
+
+        /// Path for the JSON scope plan (used with --plan-only)
+        #[arg(long, default_value = "plan.json")]
+        plan_out: String,
     },
 
     /// Generate bug bounty report from scan results
@@ -496,99 +507,64 @@ async fn main() -> Result<()> {
             writer.success("Auto scan complete");
         }
 
-        Commands::Bounty { program, depth, out, no_subs } => {
-            let out_dir = out.as_deref();
-
-            // Iterate per program so every finding keeps its program handle.
-            if program == "all" {
-                writer.info("Deep scan: fetching all program handles");
-                let handles = fetch_h1_handles(&client).await?;
-                writer.success(&format!("{} bounty programs to scan", handles.len()));
-
-                if let Some(dir) = out_dir {
-                    std::fs::create_dir_all(dir)?;
-                }
-
-                for (i, handle) in handles.iter().enumerate() {
-                    writer.info(&format!("[{}/{}] Program: {handle}", i + 1, handles.len()));
-                    let scopes = match fetch_h1_scopes(&client, handle).await {
-                        Ok(s) if !s.is_empty() => s,
-                        _ => {
-                            writer.info(&format!("  {handle}: no URL scopes, skipping"));
-                            continue;
-                        }
-                    };
-
-                    // Resume: a completed program leaves a .done marker next to
-                    // its JSONL file, so re-runs skip it entirely.
-                    let program_writer = if let Some(dir) = out_dir {
-                        let path = format!("{dir}/{handle}.jsonl");
-                        if std::path::Path::new(&format!("{path}.done")).exists() {
-                            writer.info(&format!("  {handle}: already complete, skipping"));
-                            continue;
-                        }
-                        let w = Arc::new(OutputWriter::resume(
-                            Some(&path),
-                            "jsonl",
-                            cli.no_color,
-                            cli.ai,
-                            min_severity_template.clone(),
-                        )?);
-                        w.set_program(Some((*handle).to_string()));
-                        w
-                    } else {
-                        writer.clone()
-                    };
-
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(600),
-                        run_bounty_pipeline(
-                            &client, &program_writer, &scopes, cli.threads, depth, no_subs,
-                        ),
-                    ).await;
-                    match result {
-                        Ok(Ok(())) => {
-                            if let Some(dir) = out_dir {
-                                let _ = std::fs::write(
-                                    format!("{dir}/{handle}.jsonl.done"),
-                                    format!("{}\n", scopes.len()),
-                                );
-                            }
-                        }
-                        Ok(Err(e)) => writer.info(&format!("  {handle}: error: {e}")),
-                        Err(_) => writer.info(&format!("  {handle}: timed out after 10m, moving on")),
-                    }
-                }
-                writer.success("Deep scan complete");
-            } else {
-                writer.info(&format!("Bug bounty pipeline: program={program}"));
-                let scopes = fetch_h1_scopes(&client, &program).await?;
-                if scopes.is_empty() {
-                    anyhow::bail!("No in-scope URLs found for program '{program}'");
-                }
-                writer.success(&format!("Got {} scope URLs", scopes.len()));
-
-                let program_writer = if let Some(dir) = out_dir {
-                    std::fs::create_dir_all(dir)?;
-                    let path = format!("{dir}/{program}.jsonl");
-                    let w = Arc::new(OutputWriter::resume(
-                        Some(&path),
-                        "jsonl",
-                        cli.no_color,
-                        cli.ai,
-                        min_severity_template.clone(),
-                    )?);
-                    w.set_program(Some(program.clone()));
-                    w
-                } else {
-                    writer.clone()
-                };
-
-                run_bounty_pipeline(
-                    &client, &program_writer, &scopes, cli.threads, depth, no_subs,
-                ).await?;
-                writer.success("Bounty pipeline complete");
+        Commands::Bounty {
+            program,
+            depth,
+            out,
+            no_subs,
+            plan_only,
+            plan_out,
+        } => {
+            if plan_only {
+                // Plan mode only talks to hackerone.com. It never creates a
+                // prober/crawler/scanner or sends a request to a target.
+                return run_bounty_plan(&client, &program, &plan_out, cli.ai).await;
             }
+
+            // Hard guard until the scope/budget/policy layers are wired into
+            // the live pipeline: `-p all` would otherwise hit 369 programs
+            // with no budget and no scanner policy gate.
+            if program == "all" {
+                anyhow::bail!(concat!(
+                    "Refusing to live-scan -p all: bulk scanning is not scope-safe yet; ",
+                    "run `huss bounty -p all --plan-only` and review the plan first"
+                ));
+            }
+
+            let out_dir = out.as_deref();
+            writer.info(&format!("Bug bounty pipeline: program={program}"));
+            let scopes = fetch_h1_scopes(&client, &program).await?;
+            if scopes.is_empty() {
+                anyhow::bail!("No in-scope URLs found for program '{program}'");
+            }
+            writer.success(&format!("Got {} scope URLs", scopes.len()));
+
+            let program_writer = if let Some(dir) = out_dir {
+                std::fs::create_dir_all(dir)?;
+                let path = format!("{dir}/{program}.jsonl");
+                let w = Arc::new(OutputWriter::resume(
+                    Some(&path),
+                    "jsonl",
+                    cli.no_color,
+                    cli.ai,
+                    min_severity_template.clone(),
+                )?);
+                w.set_program(Some(program.clone()));
+                w
+            } else {
+                writer.clone()
+            };
+
+            run_bounty_pipeline(
+                &client,
+                &program_writer,
+                &scopes,
+                cli.threads,
+                depth,
+                no_subs,
+            )
+            .await?;
+            writer.success("Bounty pipeline complete");
         }
 
         Commands::Report {
@@ -738,31 +714,19 @@ struct H1Scope {
 }
 
 async fn fetch_h1_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
-    if program == "all" {
-        let handles = fetch_h1_handles(client).await?;
-        let mut all = Vec::new();
-        for handle in handles {
-            if let Ok(mut scopes) = fetch_h1_program_scopes(client, &handle).await {
-                all.append(&mut scopes);
-            }
-        }
-        return Ok(all);
-    }
-
     fetch_h1_program_scopes(client, program).await
 }
 
 /// GraphQL documents. Placeholders are substituted with `str::replace`
 /// rather than `format!` so the JSON payload can be produced by
 /// `serde_json` without hand-escaping quotes or braces.
-const H1_SCOPES_QUERY: &str = r#"query { team(handle:"__PROGRAM__") { structured_scopes(first:100__AFTER__, archived:false) { pageInfo { hasNextPage endCursor } edges { node { asset_identifier asset_type eligible_for_bounty } } } } }"#;
+const H1_SCOPES_QUERY: &str = r#"query { team(handle:"__PROGRAM__") { structured_scopes(first:100__AFTER__, archived:false) { pageInfo { hasNextPage endCursor } edges { node { asset_identifier asset_type eligible_for_bounty eligible_for_submission } } } } }"#;
 const H1_TEAMS_QUERY: &str = r#"query { teams(first:100__AFTER__, secure_order_by:{started_accepting_at:{_direction:DESC}}, where:{offers_bounties:{_eq:true}}) { pageInfo { hasNextPage endCursor } edges { node { handle } } } }"#;
 
-/// Fetches every in-scope URL for one program, following the
-/// `structured_scopes` pagination cursor instead of silently capping at the
-/// first page.
-async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
-    let mut scopes: Vec<H1Scope> = Vec::new();
+/// Fetches every raw structured-scope entry for one program, following the
+/// pagination cursor instead of silently capping at the first page.
+async fn fetch_h1_program_entries(client: &HttpClient, program: &str) -> Result<Vec<ScopeEntry>> {
+    let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
 
     loop {
@@ -794,24 +758,26 @@ async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<V
         if let Some(edges) = conn.pointer("/edges").and_then(|e| e.as_array()) {
             for edge in edges {
                 let node = &edge["node"];
-                let asset_type = node["asset_type"].as_str().unwrap_or("");
-                let eligible = node["eligible_for_bounty"].as_bool().unwrap_or(false);
-                let identifier = node["asset_identifier"]
+                let asset_type = node["asset_type"].as_str().unwrap_or("").to_string();
+                let asset_identifier = node["asset_identifier"]
                     .as_str()
                     .unwrap_or("")
                     .trim()
                     .to_string();
-
-                if (asset_type == "URL" || asset_type == "API") && eligible {
-                    if let Some(url) = normalize_scope_url(&identifier) {
-                        if !scopes.iter().any(|s| s.url == url) {
-                            scopes.push(H1Scope {
-                                url,
-                                program: program.to_string(),
-                            });
-                        }
-                    }
+                if asset_type.is_empty() || asset_identifier.is_empty() {
+                    continue;
                 }
+                entries.push(ScopeEntry {
+                    handle: program.to_string(),
+                    asset_type,
+                    asset_identifier,
+                    eligible_for_bounty: node["eligible_for_bounty"].as_bool().unwrap_or(false),
+                    // Fail closed when the field is missing: an entry we
+                    // cannot prove is submission-eligible stays denied.
+                    eligible_for_submission: node["eligible_for_submission"]
+                        .as_bool()
+                        .unwrap_or(false),
+                });
             }
         }
 
@@ -829,6 +795,30 @@ async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<V
         cursor = next_cursor;
     }
 
+    Ok(entries)
+}
+
+/// URL-only view kept for the existing live pipeline. The new plan path uses
+/// `fetch_h1_program_entries` + `ScopeSet`, which also understands paths,
+/// wildcards, ports, denials, and non-web assets.
+async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
+    let entries = fetch_h1_program_entries(client, program).await?;
+    let mut scopes: Vec<H1Scope> = Vec::new();
+    for entry in entries {
+        if (entry.asset_type == "URL" || entry.asset_type == "API")
+            && entry.eligible_for_bounty
+            && entry.eligible_for_submission
+        {
+            if let Some(url) = normalize_scope_url(&entry.asset_identifier) {
+                if !scopes.iter().any(|s: &H1Scope| s.url == url) {
+                    scopes.push(H1Scope {
+                        url,
+                        program: program.to_string(),
+                    });
+                }
+            }
+        }
+    }
     Ok(scopes)
 }
 
@@ -905,7 +895,158 @@ async fn fetch_h1_handles(client: &HttpClient) -> Result<Vec<String>> {
             .map(|s| s.to_string());
     }
 
+    let mut seen = HashSet::new();
+    handles.retain(|handle| seen.insert(handle.clone()));
+    if handles.is_empty() {
+        anyhow::bail!("HackerOne returned no bounty programs");
+    }
     Ok(handles)
+}
+
+#[derive(Debug, Serialize)]
+struct ProgramPlan {
+    handle: String,
+    error: Option<String>,
+    scopes: Vec<scope::ScopeView>,
+    stats: scope::ScopeStats,
+    seeds: Vec<String>,
+    enumeration_roots: Vec<scope::EnumerationRoot>,
+}
+
+impl ProgramPlan {
+    fn failed(handle: &str, error: impl Into<String>) -> Self {
+        Self {
+            handle: handle.to_string(),
+            error: Some(error.into()),
+            scopes: Vec::new(),
+            stats: scope::ScopeStats::default(),
+            seeds: Vec::new(),
+            enumeration_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Default)]
+struct PlanTotals {
+    programs: usize,
+    with_seeds: usize,
+    wildcard_only: usize,
+    zero_seeds: usize,
+    errors: usize,
+    allow_web: usize,
+    deny_entries: usize,
+    skipped_no_bounty: usize,
+    unsupported_assets: usize,
+    seeds: usize,
+    enumeration_roots: usize,
+    path_scoped_scopes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct BountyPlan {
+    generated_at_unix: u64,
+    programs_total: usize,
+    programs: Vec<ProgramPlan>,
+    totals: PlanTotals,
+}
+
+fn build_program_plan(handle: &str, entries: &[ScopeEntry]) -> ProgramPlan {
+    let scope_set = ScopeSet::from_entries(entries);
+    ProgramPlan {
+        handle: handle.to_string(),
+        error: None,
+        scopes: entries.iter().map(scope::describe_entry).collect(),
+        stats: scope_set.stats(),
+        seeds: scope_set.seeds(),
+        enumeration_roots: scope_set.enumeration_roots(),
+    }
+}
+
+fn summarize_plans(programs: &[ProgramPlan]) -> PlanTotals {
+    let mut totals = PlanTotals {
+        programs: programs.len(),
+        ..PlanTotals::default()
+    };
+    for program in programs {
+        totals.allow_web += program.stats.allow_web;
+        totals.deny_entries += program.stats.deny;
+        totals.skipped_no_bounty += program.stats.skipped_no_bounty;
+        totals.unsupported_assets += program.stats.unsupported;
+        totals.path_scoped_scopes += program.stats.path_scoped;
+        if program.error.is_some() {
+            totals.errors += 1;
+            continue;
+        }
+        totals.seeds += program.seeds.len();
+        totals.enumeration_roots += program.enumeration_roots.len();
+        if !program.seeds.is_empty() {
+            totals.with_seeds += 1;
+        } else if program.stats.wildcard_only {
+            totals.wildcard_only += 1;
+        } else {
+            totals.zero_seeds += 1;
+        }
+    }
+    totals
+}
+
+async fn run_bounty_plan(
+    client: &HttpClient,
+    program: &str,
+    plan_out: &str,
+    ai: bool,
+) -> Result<()> {
+    let handles = if program == "all" {
+        fetch_h1_handles(client).await?
+    } else {
+        vec![program.to_string()]
+    };
+    if handles.is_empty() {
+        anyhow::bail!("No bounty programs to plan");
+    }
+
+    let mut programs = Vec::with_capacity(handles.len());
+    for (index, handle) in handles.iter().enumerate() {
+        match fetch_h1_program_entries(client, handle).await {
+            Ok(entries) => programs.push(build_program_plan(handle, &entries)),
+            Err(error) => programs.push(ProgramPlan::failed(handle, format!("{error:#}"))),
+        }
+        if (index + 1) % 25 == 0 || index + 1 == handles.len() {
+            eprintln!("[plan] {}/{} programs", index + 1, handles.len());
+        }
+    }
+
+    let totals = summarize_plans(&programs);
+    let plan = BountyPlan {
+        generated_at_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+        programs_total: handles.len(),
+        programs,
+        totals,
+    };
+
+    if let Some(parent) = std::path::Path::new(plan_out).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(plan_out, serde_json::to_string_pretty(&plan)?)?;
+
+    if ai {
+        println!("{}", serde_json::to_string(&plan.totals)?);
+    } else {
+        eprintln!(
+            "[+] Plan written to {plan_out}: {} programs, {} seeds, {} wildcard-only, {} zero-seed, {} errors",
+            plan.totals.programs,
+            plan.totals.seeds,
+            plan.totals.wildcard_only,
+            plan.totals.zero_seeds,
+            plan.totals.errors
+        );
+    }
+    Ok(())
 }
 
 async fn run_bounty_pipeline(
@@ -1056,6 +1197,7 @@ mod h1_graphql_tests {
         let q = v["query"].as_str().unwrap();
         assert!(q.contains(r#"team(handle:"airtable")"#));
         assert!(q.contains("structured_scopes(first:100, archived:false)"));
+        assert!(q.contains("eligible_for_submission"));
         assert_eq!(q.matches('{').count(), q.matches('}').count());
     }
 
@@ -1067,5 +1209,71 @@ mod h1_graphql_tests {
         assert!(q.contains(r#"after:"MTAw""#));
         assert!(q.contains("offers_bounties:{_eq:true}"));
         assert_eq!(q.matches('{').count(), q.matches('}').count());
+    }
+
+    fn scope_entry(asset_type: &str, identifier: &str) -> ScopeEntry {
+        ScopeEntry {
+            handle: "test".to_string(),
+            asset_type: asset_type.to_string(),
+            asset_identifier: identifier.to_string(),
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+        }
+    }
+
+    #[test]
+    fn build_program_plan_classifies_entries_and_counts() {
+        let mut denied = scope_entry("URL", "https://example.com/admin/*");
+        denied.eligible_for_bounty = false;
+        denied.eligible_for_submission = false;
+        let entries = vec![
+            scope_entry("URL", "https://example.com/api/*"),
+            scope_entry("WILDCARD", "*.example.net"),
+            denied,
+            scope_entry("IP_ADDRESS", "203.0.113.10"),
+        ];
+
+        let plan = build_program_plan("demo", &entries);
+        assert_eq!(plan.handle, "demo");
+        assert!(plan.error.is_none());
+        assert_eq!(plan.scopes.len(), 4);
+        assert_eq!(plan.stats.total_entries, 4);
+        assert_eq!(plan.stats.allow_web, 2);
+        assert_eq!(plan.stats.allow_wildcard, 1);
+        assert_eq!(plan.stats.deny, 1);
+        assert_eq!(plan.stats.unsupported, 1);
+        assert_eq!(plan.stats.path_scoped, 1);
+        assert_eq!(plan.seeds, vec!["https://example.com/api"]);
+        assert_eq!(plan.enumeration_roots.len(), 1);
+    }
+
+    #[test]
+    fn empty_program_plan_has_zero_seeds() {
+        let plan = build_program_plan("empty", &[]);
+        assert!(plan.stats.zero_seeds);
+        assert!(plan.seeds.is_empty());
+        assert!(plan.enumeration_roots.is_empty());
+    }
+
+    #[test]
+    fn plan_totals_separate_seeded_wildcard_and_empty_programs() {
+        let seeded = build_program_plan(
+            "seeded",
+            &[scope_entry("URL", "https://seeded.example/api/*")],
+        );
+        let wildcard =
+            build_program_plan("wildcard", &[scope_entry("WILDCARD", "*.wildcard.example")]);
+        let empty = build_program_plan("empty", &[]);
+        let failed = ProgramPlan::failed("failed", "boom");
+
+        let totals = summarize_plans(&[seeded, wildcard, empty, failed]);
+        assert_eq!(totals.programs, 4);
+        assert_eq!(totals.with_seeds, 1);
+        assert_eq!(totals.wildcard_only, 1);
+        assert_eq!(totals.zero_seeds, 1);
+        assert_eq!(totals.errors, 1);
+        assert_eq!(totals.seeds, 1);
+        assert_eq!(totals.enumeration_roots, 1);
+        assert_eq!(totals.path_scoped_scopes, 1);
     }
 }
