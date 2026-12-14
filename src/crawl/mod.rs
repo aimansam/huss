@@ -7,12 +7,16 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::client::HttpClient;
+use crate::scope::ScopeSet;
 
 pub struct Crawler {
     client: HttpClient,
     concurrency: usize,
     max_depth: usize,
     silent: bool,
+    /// When present, every link, form action, and script URL is rechecked
+    /// before it is placed in the crawl result.
+    scope: Option<Arc<ScopeSet>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -51,10 +55,24 @@ impl Crawler {
             concurrency,
             max_depth,
             silent,
+            scope: None,
         }
     }
 
+    /// Rechecks crawler output against the program scope. The HTTP client
+    /// already blocks out-of-scope requests; this prevents denied URLs and
+    /// form actions from ever reaching the scanner queue.
+    pub fn with_scope(mut self, scope: Arc<ScopeSet>) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     pub async fn crawl(&self, start_url: &str) -> Result<CrawlResult> {
+        if let Some(scope) = &self.scope {
+            if !scope.allows(start_url) {
+                anyhow::bail!("refusing to crawl out-of-scope URL: {start_url}");
+            }
+        }
         let base = Url::parse(start_url)?;
         let base_domain = base.host_str().unwrap_or("").to_string();
 
@@ -82,6 +100,7 @@ impl Crawler {
                     let all_endpoints = all_endpoints.clone();
                     let next_queue = next_queue.clone();
                     let base_domain = base_domain.clone();
+                    let scope = self.scope.clone();
                     let max_depth = self.max_depth;
                     let silent = self.silent;
 
@@ -96,6 +115,10 @@ impl Crawler {
 
                         if !silent {
                             println!("  {url}");
+                        }
+
+                        if client.budget_exhausted() {
+                            return;
                         }
 
                         let resp = match client.get(&url).await {
@@ -125,12 +148,14 @@ impl Crawler {
                         for el in doc.select(&link_sel) {
                             if let Some(href) = el.value().attr("href") {
                                 if let Some(abs) = resolve_url(&url, href) {
-                                    if is_same_scope(&abs, &base_domain) {
-                                        all_urls.lock().await.push(abs.clone());
-                                        if depth + 1 <= max_depth {
-                                            let clean = abs.split('?').next().unwrap_or(&abs).to_string();
-                                            next_queue.lock().await.push((clean, depth + 1));
-                                        }
+                                    if !is_url_allowed(&abs, &scope, &base_domain) {
+                                        continue;
+                                    }
+                                    all_urls.lock().await.push(abs.clone());
+                                    if depth + 1 <= max_depth {
+                                        let clean =
+                                            abs.split('?').next().unwrap_or(&abs).to_string();
+                                        next_queue.lock().await.push((clean, depth + 1));
                                     }
                                     // Collect params
                                     if let Ok(parsed) = Url::parse(&abs) {
@@ -139,10 +164,10 @@ impl Crawler {
                                             .map(|(k, _)| k.to_string())
                                             .collect();
                                         if !params.is_empty() {
-                                            all_params.lock().await.push(ParamInfo {
-                                                url: abs,
-                                                params,
-                                            });
+                                            all_params
+                                                .lock()
+                                                .await
+                                                .push(ParamInfo { url: abs, params });
                                         }
                                     }
                                 }
@@ -151,26 +176,25 @@ impl Crawler {
 
                         // Extract forms
                         let form_sel = scraper::Selector::parse("form").unwrap();
-                        let input_sel = scraper::Selector::parse("input, textarea, select").unwrap();
+                        let input_sel =
+                            scraper::Selector::parse("input, textarea, select").unwrap();
                         for form in doc.select(&form_sel) {
                             let action = form
                                 .value()
                                 .attr("action")
                                 .and_then(|a| resolve_url(&url, a))
                                 .unwrap_or_else(|| url.clone());
-                            let method = form
-                                .value()
-                                .attr("method")
-                                .unwrap_or("GET")
-                                .to_uppercase();
+                            let method =
+                                form.value().attr("method").unwrap_or("GET").to_uppercase();
+
+                            // Never hand a scanner an out-of-scope form action.
+                            if !is_url_allowed(&action, &scope, &base_domain) {
+                                continue;
+                            }
 
                             let mut inputs = Vec::new();
                             for inp in form.select(&input_sel) {
-                                let name = inp
-                                    .value()
-                                    .attr("name")
-                                    .unwrap_or_default()
-                                    .to_string();
+                                let name = inp.value().attr("name").unwrap_or_default().to_string();
                                 if name.is_empty() {
                                     continue;
                                 }
@@ -201,7 +225,9 @@ impl Crawler {
                         for el in doc.select(&script_sel) {
                             if let Some(src) = el.value().attr("src") {
                                 if let Some(abs) = resolve_url(&url, src) {
-                                    all_js.lock().await.insert(abs);
+                                    if is_url_allowed(&abs, &scope, &base_domain) {
+                                        all_js.lock().await.insert(abs);
+                                    }
                                 }
                             }
                         }
@@ -295,10 +321,107 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
+fn is_url_allowed(url: &str, scope: &Option<Arc<ScopeSet>>, base_domain: &str) -> bool {
+    match scope {
+        Some(scope) => scope.allows(url),
+        None => is_same_scope(url, base_domain),
+    }
+}
+
 fn is_same_scope(url: &str, base_domain: &str) -> bool {
     Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .map(|h| h == base_domain || h.ends_with(&format!(".{base_domain}")))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::HttpOptions;
+    use crate::scope::ScopeEntry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn entry(identifier: &str) -> ScopeEntry {
+        ScopeEntry {
+            handle: "test".to_string(),
+            asset_type: "URL".to_string(),
+            asset_identifier: identifier.to_string(),
+            eligible_for_bounty: true,
+            eligible_for_submission: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_crawl_drops_denied_links_forms_and_scripts() {
+        let outside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outside_port = outside.local_addr().unwrap().port();
+        let inside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inside_port = inside.local_addr().unwrap().port();
+
+        let body = format!(
+            r#"<html><body>
+                <a href="/ok?x=1">ok</a>
+                <a href="http://localhost:{outside_port}/evil">bad</a>
+                <form action="/ok" method="GET"><input name="q"></form>
+                <form action="http://localhost:{outside_port}/steal" method="GET"><input name="q"></form>
+                <script src="/ok.js"></script>
+                <script src="http://localhost:{outside_port}/bad.js"></script>
+            </body></html>"#
+        );
+
+        tokio::spawn(async move {
+            let (mut socket, _) = inside.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let scope = Arc::new(ScopeSet::from_entries(&[entry(&format!(
+            "http://127.0.0.1:{inside_port}"
+        ))]));
+        let client = HttpClient::scoped(HttpOptions::default(), scope.clone()).unwrap();
+        let crawler = Crawler::new(client, 1, 0, true).with_scope(scope);
+
+        let result = crawler
+            .crawl(&format!("http://127.0.0.1:{inside_port}/"))
+            .await
+            .expect("crawl should succeed");
+
+        assert!(result.urls.iter().any(|url| url.contains("/ok?x=1")));
+        assert!(
+            result
+                .urls
+                .iter()
+                .all(|url| !url.contains(&outside_port.to_string())),
+            "denied link leaked into crawl output: {:?}",
+            result.urls
+        );
+        assert_eq!(result.forms.len(), 1);
+        assert!(result.forms[0].action.contains("/ok"));
+        assert!(
+            result
+                .forms
+                .iter()
+                .all(|form| !form.action.contains(&outside_port.to_string())),
+            "denied form action leaked into crawl output: {:?}",
+            result.forms
+        );
+        assert!(result.js_files.iter().any(|url| url.contains("/ok.js")));
+        assert!(
+            result
+                .js_files
+                .iter()
+                .all(|url| !url.contains(&outside_port.to_string())),
+            "denied script leaked into crawl output: {:?}",
+            result.js_files
+        );
+    }
 }

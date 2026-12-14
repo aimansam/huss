@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
-use client::{HttpClient, HttpOptions};
+use client::{HttpClient, HttpOptions, RequestBudget};
 use output::OutputWriter;
 use scope::{ScopeEntry, ScopeSet};
 
@@ -30,7 +30,11 @@ const BANNER: &str = r#"
 "#;
 
 #[derive(Parser)]
-#[command(name = "huss", version, about = "Web penetration testing toolkit for bug bounty")]
+#[command(
+    name = "huss",
+    version,
+    about = "Web penetration testing toolkit for bug bounty"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -63,6 +67,10 @@ struct Cli {
     #[arg(short = 'L', long, global = true)]
     follow_redirects: bool,
 
+    /// Disable TLS certificate verification (target scans should leave this off)
+    #[arg(long, global = true)]
+    insecure: bool,
+
     /// Output file
     #[arg(short = 'o', long, global = true)]
     output: Option<String>,
@@ -90,6 +98,10 @@ struct Cli {
     /// Bounty mode: only show high+ severity findings (shortcut for --min-severity high)
     #[arg(short = 'b', long, global = true)]
     bounty: bool,
+
+    /// Scanner policy: safe, standard, intrusive (bounty defaults to safe)
+    #[arg(long, value_enum, global = true)]
+    profile: Option<scan::ScanProfile>,
 }
 
 #[derive(Subcommand)]
@@ -200,6 +212,18 @@ enum Commands {
         /// Path for the JSON scope plan (used with --plan-only)
         #[arg(long, default_value = "plan.json")]
         plan_out: String,
+
+        /// Hard cap on target HTTP requests for this program (0 = unlimited)
+        #[arg(long, default_value = "2000")]
+        max_requests: usize,
+
+        /// Hard cap on requests to any single target host (0 = unlimited)
+        #[arg(long, default_value = "500")]
+        max_requests_per_host: usize,
+
+        /// Abort the live pipeline after this many seconds (0 = no limit)
+        #[arg(long, default_value = "900")]
+        max_runtime: u64,
     },
 
     /// Generate bug bounty report from scan results
@@ -249,18 +273,23 @@ async fn main() -> Result<()> {
         }),
         headers: custom_headers,
         rate_limit_rps: Some(cli.rate_limit).filter(|r| *r > 0.0),
+        accept_invalid_certs: cli.insecure,
+        cookie_store: true,
     };
 
-    let client = HttpClient::new(http_opts)?;
+    let client = HttpClient::new(http_opts.clone())?;
     let effective_silent = cli.silent || cli.ai;
 
     let min_severity = if cli.bounty {
         Some(output::Severity::High)
     } else {
-        cli.min_severity.as_deref().and_then(output::Severity::from_str)
+        cli.min_severity
+            .as_deref()
+            .and_then(output::Severity::from_str)
     };
 
     let min_severity_template = min_severity.clone();
+    let scan_profile = cli.profile;
     let writer = Arc::new(OutputWriter::new(
         cli.output.as_deref(),
         &cli.format,
@@ -278,7 +307,10 @@ async fn main() -> Result<()> {
 
             if cli.ai {
                 #[derive(Serialize)]
-                struct AiSubs { total: usize, domains: Vec<String> }
+                struct AiSubs {
+                    total: usize,
+                    domains: Vec<String>,
+                }
                 let out = AiSubs {
                     total: results.len(),
                     domains: results.iter().map(|r| r.domain.clone()).collect(),
@@ -304,17 +336,28 @@ async fn main() -> Result<()> {
 
             if cli.ai {
                 #[derive(Serialize)]
-                struct AiProbe { total: usize, hosts: Vec<AiHost> }
+                struct AiProbe {
+                    total: usize,
+                    hosts: Vec<AiHost>,
+                }
                 #[derive(Serialize)]
-                struct AiHost { url: String, status: u16, title: Option<String>, tech: Vec<String> }
+                struct AiHost {
+                    url: String,
+                    status: u16,
+                    title: Option<String>,
+                    tech: Vec<String>,
+                }
                 let out = AiProbe {
                     total: results.len(),
-                    hosts: results.iter().map(|r| AiHost {
-                        url: r.url.clone(),
-                        status: r.status,
-                        title: r.title.clone(),
-                        tech: r.technologies.clone(),
-                    }).collect(),
+                    hosts: results
+                        .iter()
+                        .map(|r| AiHost {
+                            url: r.url.clone(),
+                            status: r.status,
+                            title: r.title.clone(),
+                            tech: r.technologies.clone(),
+                        })
+                        .collect(),
                 };
                 println!("{}", serde_json::to_string(&out)?);
             } else if cli.format == "json" || cli.format == "jsonl" {
@@ -334,7 +377,10 @@ async fn main() -> Result<()> {
             let result = crawler.crawl(&url).await?;
             writer.success(&format!(
                 "Found {} URLs, {} forms, {} JS files, {} endpoints",
-                result.urls.len(), result.forms.len(), result.js_files.len(), result.endpoints.len(),
+                result.urls.len(),
+                result.forms.len(),
+                result.js_files.len(),
+                result.endpoints.len(),
             ));
 
             if cli.ai {
@@ -349,16 +395,26 @@ async fn main() -> Result<()> {
                     api_endpoints: Vec<String>,
                 }
                 #[derive(Serialize)]
-                struct AiForm { action: String, method: String, params: Vec<String> }
-                let param_urls: Vec<String> = result.urls.iter()
+                struct AiForm {
+                    action: String,
+                    method: String,
+                    params: Vec<String>,
+                }
+                let param_urls: Vec<String> = result
+                    .urls
+                    .iter()
                     .filter(|u| u.contains('?'))
                     .cloned()
                     .collect();
-                let forms: Vec<AiForm> = result.forms.iter().map(|f| AiForm {
-                    action: f.action.clone(),
-                    method: f.method.clone(),
-                    params: f.inputs.iter().map(|i| i.name.clone()).collect(),
-                }).collect();
+                let forms: Vec<AiForm> = result
+                    .forms
+                    .iter()
+                    .map(|f| AiForm {
+                        action: f.action.clone(),
+                        method: f.method.clone(),
+                        params: f.inputs.iter().map(|i| i.name.clone()).collect(),
+                    })
+                    .collect();
                 let out = AiCrawl {
                     urls: result.urls.len(),
                     forms: result.forms.len(),
@@ -388,7 +444,12 @@ async fn main() -> Result<()> {
             };
 
             writer.info(&format!("Scanning {} URLs", urls.len()));
-            let engine = scan::ScanEngine::new(client, writer.clone(), cli.threads);
+            let engine = scan::ScanEngine::new(
+                client,
+                writer.clone(),
+                cli.threads,
+                scan_profile.unwrap_or(scan::ScanProfile::Intrusive),
+            );
             engine.scan_urls(urls).await;
         }
 
@@ -401,21 +462,24 @@ async fn main() -> Result<()> {
             let words = if let Some(path) = wordlist {
                 read_lines(&path)?
             } else {
-                fuzz::BUILTIN_WORDLIST.iter().map(|s| s.to_string()).collect()
+                fuzz::BUILTIN_WORDLIST
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
             };
 
-            let exts: Vec<String> = extensions.split(',').map(|s| s.trim().to_string()).collect();
+            let exts: Vec<String> = extensions
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect();
             let filter: Vec<u16> = filter_status
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|c| c.trim().parse().ok())
-                        .collect()
-                })
+                .map(|s| s.split(',').filter_map(|c| c.trim().parse().ok()).collect())
                 .unwrap_or_default();
 
             writer.info(&format!(
                 "Fuzzing {url} ({} words, extensions: {})",
-                words.len(), extensions
+                words.len(),
+                extensions
             ));
 
             let fuzzer = fuzz::DirFuzzer::new(
@@ -478,7 +542,9 @@ async fn main() -> Result<()> {
                     }
                     for form in &result.forms {
                         if form.method == "GET" && !form.inputs.is_empty() {
-                            let params: String = form.inputs.iter()
+                            let params: String = form
+                                .inputs
+                                .iter()
                                 .map(|i| format!("{}=test", i.name))
                                 .collect::<Vec<_>>()
                                 .join("&");
@@ -498,10 +564,19 @@ async fn main() -> Result<()> {
                 scan_targets.push(host.url.clone());
             }
 
-            writer.success(&format!("Collected {} URLs ({} scan targets)", all_urls.len(), scan_targets.len()));
+            writer.success(&format!(
+                "Collected {} URLs ({} scan targets)",
+                all_urls.len(),
+                scan_targets.len()
+            ));
             writer.info("Phase 5: Vulnerability scanning");
 
-            let engine = scan::ScanEngine::new(client.clone(), writer.clone(), cli.threads);
+            let engine = scan::ScanEngine::new(
+                client.clone(),
+                writer.clone(),
+                cli.threads,
+                scan_profile.unwrap_or(scan::ScanProfile::Intrusive),
+            );
             engine.scan_urls(scan_targets).await;
 
             writer.success("Auto scan complete");
@@ -514,6 +589,9 @@ async fn main() -> Result<()> {
             no_subs,
             plan_only,
             plan_out,
+            max_requests,
+            max_requests_per_host,
+            max_runtime,
         } => {
             if plan_only {
                 // Plan mode only talks to hackerone.com. It never creates a
@@ -521,23 +599,51 @@ async fn main() -> Result<()> {
                 return run_bounty_plan(&client, &program, &plan_out, cli.ai).await;
             }
 
-            // Hard guard until the scope/budget/policy layers are wired into
-            // the live pipeline: `-p all` would otherwise hit 369 programs
-            // with no budget and no scanner policy gate.
+            // Live `-p all` remains disabled: each individual program now has
+            // scope, request-budget, and scanner-policy enforcement, but bulk
+            // mode still lacks one aggregate budget across all programs.
             if program == "all" {
                 anyhow::bail!(concat!(
-                    "Refusing to live-scan -p all: bulk scanning is not scope-safe yet; ",
-                    "run `huss bounty -p all --plan-only` and review the plan first"
+                    "Refusing to live-scan -p all: bulk mode needs an aggregate budget across ",
+                    "programs; run `huss bounty -p all --plan-only` first"
                 ));
             }
 
             let out_dir = out.as_deref();
+            let profile = scan_profile.unwrap_or(scan::ScanProfile::Safe);
             writer.info(&format!("Bug bounty pipeline: program={program}"));
-            let scopes = fetch_h1_scopes(&client, &program).await?;
-            if scopes.is_empty() {
-                anyhow::bail!("No in-scope URLs found for program '{program}'");
+            writer.info(&format!("Scanner policy: {}", profile.label()));
+            let entries = fetch_h1_program_entries(&client, &program).await?;
+            let scope_set = Arc::new(ScopeSet::from_entries(&entries));
+            let stats = scope_set.stats();
+            if stats.seeds == 0 && stats.enumeration_roots == 0 {
+                anyhow::bail!(
+                    "No scannable web scope found for program '{program}' \
+                     ({} entries, {} web assets, {} unsupported, {} excluded from bounty)",
+                    stats.total_entries,
+                    stats.allow_web,
+                    stats.unsupported,
+                    stats.skipped_no_bounty
+                );
             }
-            writer.success(&format!("Got {} scope URLs", scopes.len()));
+            writer.success(&format!(
+                "Scope: {} web assets, {} seeds, {} enumeration roots, {} denied",
+                stats.allow_web, stats.seeds, stats.enumeration_roots, stats.deny
+            ));
+
+            // Target traffic uses a separate, scoped client. HackerOne and
+            // subdomain-enumeration source requests deliberately stay on the
+            // unscoped client above.
+            let target_opts = HttpOptions {
+                cookie_store: false,
+                ..http_opts.clone()
+            };
+            let budget = Arc::new(RequestBudget::new(
+                (max_requests > 0).then_some(max_requests),
+                (max_requests_per_host > 0).then_some(max_requests_per_host),
+            ));
+            let target_client =
+                HttpClient::scoped_with_budget(target_opts, scope_set.clone(), budget)?;
 
             let program_writer = if let Some(dir) = out_dir {
                 std::fs::create_dir_all(dir)?;
@@ -555,15 +661,35 @@ async fn main() -> Result<()> {
                 writer.clone()
             };
 
-            run_bounty_pipeline(
+            let pipeline = run_bounty_pipeline(
                 &client,
+                &target_client,
                 &program_writer,
-                &scopes,
+                &scope_set,
                 cli.threads,
                 depth,
                 no_subs,
-            )
-            .await?;
+                profile,
+            );
+            if max_runtime == 0 {
+                pipeline.await?;
+            } else {
+                match tokio::time::timeout(Duration::from_secs(max_runtime), pipeline).await {
+                    Ok(result) => result?,
+                    Err(_) => anyhow::bail!(
+                        "bounty pipeline exceeded --max-runtime ({max_runtime}s); stopping"
+                    ),
+                }
+            }
+            writer.info(&format!(
+                "Target requests used: {} (limit {})",
+                target_client.budget_used().unwrap_or(0),
+                if max_requests == 0 {
+                    "unlimited".to_string()
+                } else {
+                    max_requests.to_string()
+                }
+            ));
             writer.success("Bounty pipeline complete");
         }
 
@@ -658,23 +784,29 @@ fn parse_findings_input(content: &str) -> Result<Vec<output::Finding>> {
 
     let try_ai_parse = |text: &str| -> Option<Vec<output::Finding>> {
         let report: AiReport = serde_json::from_str(text).ok()?;
-        Some(report.findings.into_iter().map(|f| output::Finding {
-            finding_type: f.t,
-            severity: match f.s.as_str() {
-                "C" => output::Severity::Critical,
-                "H" => output::Severity::High,
-                "M" => output::Severity::Medium,
-                "L" => output::Severity::Low,
-                _ => output::Severity::Info,
-            },
-            url: f.u,
-            method: Some("GET".to_string()),
-            parameter: f.p,
-            payload: f.v,
-            evidence: f.e,
-            status_code: None,
-            extra: None,
-        }).collect())
+        Some(
+            report
+                .findings
+                .into_iter()
+                .map(|f| output::Finding {
+                    finding_type: f.t,
+                    severity: match f.s.as_str() {
+                        "C" => output::Severity::Critical,
+                        "H" => output::Severity::High,
+                        "M" => output::Severity::Medium,
+                        "L" => output::Severity::Low,
+                        _ => output::Severity::Info,
+                    },
+                    url: f.u,
+                    method: Some("GET".to_string()),
+                    parameter: f.p,
+                    payload: f.v,
+                    evidence: f.e,
+                    status_code: None,
+                    extra: None,
+                })
+                .collect(),
+        )
     };
 
     if let Some(findings) = try_ai_parse(content) {
@@ -704,17 +836,6 @@ fn parse_findings_input(content: &str) -> Result<Vec<output::Finding>> {
     }
 
     anyhow::bail!("Could not parse input as JSON findings, AI report, or JSONL")
-}
-
-#[derive(Debug, Clone)]
-struct H1Scope {
-    url: String,
-    #[allow(dead_code)]
-    program: String,
-}
-
-async fn fetch_h1_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
-    fetch_h1_program_scopes(client, program).await
 }
 
 /// GraphQL documents. Placeholders are substituted with `str::replace`
@@ -796,56 +917,6 @@ async fn fetch_h1_program_entries(client: &HttpClient, program: &str) -> Result<
     }
 
     Ok(entries)
-}
-
-/// URL-only view kept for the existing live pipeline. The new plan path uses
-/// `fetch_h1_program_entries` + `ScopeSet`, which also understands paths,
-/// wildcards, ports, denials, and non-web assets.
-async fn fetch_h1_program_scopes(client: &HttpClient, program: &str) -> Result<Vec<H1Scope>> {
-    let entries = fetch_h1_program_entries(client, program).await?;
-    let mut scopes: Vec<H1Scope> = Vec::new();
-    for entry in entries {
-        if (entry.asset_type == "URL" || entry.asset_type == "API")
-            && entry.eligible_for_bounty
-            && entry.eligible_for_submission
-        {
-            if let Some(url) = normalize_scope_url(&entry.asset_identifier) {
-                if !scopes.iter().any(|s: &H1Scope| s.url == url) {
-                    scopes.push(H1Scope {
-                        url,
-                        program: program.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(scopes)
-}
-
-/// True when `host` equals a scope host or is a subdomain of one.
-fn host_in_scope(host: &str, scope_hosts: &[String]) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    scope_hosts.iter().any(|scope| {
-        host == *scope || host.ends_with(&format!(".{scope}"))
-    })
-}
-
-fn normalize_scope_url(identifier: &str) -> Option<String> {
-    if identifier.starts_with("http") {
-        if let Ok(parsed) = url::Url::parse(identifier) {
-            if let Some(host) = parsed.host_str() {
-                return Some(format!("{}://{}", parsed.scheme(), host));
-            }
-        }
-    } else if identifier.starts_with("*.") {
-        let base = &identifier[2..];
-        if base.contains('.') {
-            return Some(format!("https://{base}"));
-        }
-    } else if identifier.contains('.') && !identifier.contains(' ') {
-        return Some(format!("https://{identifier}"));
-    }
-    None
 }
 
 async fn fetch_h1_handles(client: &HttpClient) -> Result<Vec<String>> {
@@ -1050,133 +1121,153 @@ async fn run_bounty_plan(
 }
 
 async fn run_bounty_pipeline(
-    client: &HttpClient,
+    source_client: &HttpClient,
+    target_client: &HttpClient,
     writer: &Arc<OutputWriter>,
-    scopes: &[H1Scope],
+    scope_set: &Arc<ScopeSet>,
     threads: usize,
     depth: usize,
     no_subs: bool,
+    profile: scan::ScanProfile,
 ) -> Result<()> {
-    let skip_enum: &[&str] = &[
-        "amazonaws.com", "cloudfront.net", "azurewebsites.net",
-        "cloudapp.net", "azure-api.net", "blob.core.windows.net",
-        "herokuapp.com", "netlify.app", "netlify.com", "vercel.app",
-        "firebaseapp.com", "web.app", "appspot.com", "run.app",
-        "cloudfunctions.net", "github.io", "gitlab.io", "bitbucket.io",
-        "shopify.com", "myshopify.com", "squarespace.com",
-        "wpengine.com", "pantheonsite.io", "fly.dev",
-        "fastly.net", "edgekey.net", "akamaized.net",
-        "s3.amazonaws.com", "elasticbeanstalk.com",
-    ];
-    let cc_slds: &[&str] = &[
-        "co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go",
-    ];
+    let mut targets = Vec::new();
+    let mut seen_targets = HashSet::new();
 
-    let mut domains = Vec::new();
-    let mut direct_urls = Vec::new();
-    for scope in scopes {
-        if let Ok(parsed) = url::Url::parse(&scope.url) {
-            if let Some(host) = parsed.host_str() {
-                direct_urls.push(scope.url.clone());
-                let host = host.to_string();
-                let parts: Vec<&str> = host.split('.').collect();
-                let root = if parts.len() >= 3
-                    && parts[parts.len() - 1].len() <= 2
-                    && cc_slds.contains(&parts[parts.len() - 2])
-                {
-                    format!("{}.{}.{}", parts[parts.len() - 3], parts[parts.len() - 2], parts[parts.len() - 1])
-                } else if parts.len() >= 2 {
-                    format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-                } else {
-                    host.clone()
-                };
-                if !skip_enum.iter().any(|s| root == *s || host.ends_with(s)) {
-                    if !domains.contains(&root) {
-                        domains.push(root);
-                    }
-                }
-            }
+    // Exact URL/domain assets become concrete seeds. Path-scoped assets keep
+    // their path; the scoped client refuses to widen them to the root.
+    for seed in scope_set.seeds() {
+        if scope_set.allows(&seed) && seen_targets.insert(seed.clone()) {
+            targets.push(seed);
         }
     }
 
-    let mut all_hosts: Vec<String> = direct_urls.clone();
-    // Strict allowlist: enumerated subdomains must belong to a scope host.
-    let scope_hosts: Vec<String> = scopes
-        .iter()
-        .filter_map(|s| {
-            url::Url::parse(&s.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        })
-        .collect();
+    // Wildcard-only programs are scanned through enumeration roots. Exact
+    // hosts never enumerate subdomains because ScopeSet treats exact host
+    // assets as exactly one host.
     if !no_subs {
-        let enumerator = recon::SubdomainEnumerator::new(client.clone(), true);
-        for domain in &domains {
-            match enumerator.enumerate(domain).await {
+        let enumerator = recon::SubdomainEnumerator::new(source_client.clone(), true);
+        for root in scope_set.enumeration_roots() {
+            match enumerator.enumerate(&root.suffix).await {
                 Ok(subs) => {
-                    writer.info(&format!("  {domain}: {} subs", subs.len()));
-                    for s in subs {
-                        if !host_in_scope(&s.domain, &scope_hosts) {
+                    writer.info(&format!("  {}: {} subs", root.suffix, subs.len()));
+                    for sub in subs {
+                        if !scope_set.allows_host(&sub.domain) {
                             continue;
                         }
-                        if !all_hosts.contains(&s.domain) {
-                            all_hosts.push(s.domain);
+                        for url in enumeration_urls(&root, &sub.domain) {
+                            if scope_set.allows(&url) && seen_targets.insert(url.clone()) {
+                                targets.push(url);
+                            }
                         }
                     }
                 }
-                Err(_) => {}
+                Err(error) => {
+                    writer.info(&format!("  {}: enumeration failed: {error}", root.suffix))
+                }
             }
         }
     }
 
-    let prober = recon::HttpProber::new(client.clone(), threads, true);
-    let live = prober.probe(all_hosts).await;
+    targets.retain(|url| scope_set.allows(url));
+    if targets.is_empty() {
+        writer.info("  no scoped targets to probe");
+        return Ok(());
+    }
+    if target_client.budget_exhausted() {
+        writer.info("  request budget exhausted before probing");
+        return Ok(());
+    }
+
+    let prober = recon::HttpProber::new(target_client.clone(), threads, true);
+    let live = prober.probe(targets).await;
     if live.is_empty() {
+        writer.info("  no live scoped hosts");
         return Ok(());
     }
     writer.info(&format!("  {} live hosts", live.len()));
-
-    // Takeover check
-    let live_domains: Vec<String> = live.iter().filter_map(|h| {
-        url::Url::parse(&h.url).ok()
-            .and_then(|u| u.host_str().map(|s| s.to_string()))
-    }).collect();
-    let checker = recon::TakeoverChecker::new(client.clone(), true);
-    let takeover_findings = checker.check(&live_domains).await;
-    for f in &takeover_findings {
-        writer.write(f.clone());
+    if target_client.budget_exhausted() {
+        writer.info("  request budget exhausted during probing");
+        return Ok(());
     }
 
-    // Crawl + Scan
+    // Crawl + scan with both the scoped crawler and the scoped HTTP client.
     let mut scan_targets = Vec::new();
     for host in &live {
-        let crawler = crawl::Crawler::new(client.clone(), threads, depth, true);
-        if let Ok(result) = crawler.crawl(&host.url).await {
-            for url in &result.urls {
-                if url.contains('?') {
-                    scan_targets.push(url.clone());
-                }
-            }
-            for form in &result.forms {
-                if form.method == "GET" && !form.inputs.is_empty() {
-                    let params: String = form.inputs.iter()
-                        .map(|i| format!("{}=test", i.name))
-                        .collect::<Vec<_>>()
-                        .join("&");
-                    scan_targets.push(format!("{}?{}", form.action, params));
-                }
-            }
+        if target_client.budget_exhausted() {
+            writer.info("  request budget exhausted during crawl");
+            break;
         }
-        scan_targets.push(host.url.clone());
+        let crawler = crawl::Crawler::new(target_client.clone(), threads, depth, true)
+            .with_scope(scope_set.clone());
+        match crawler.crawl(&host.url).await {
+            Ok(result) => {
+                for url in &result.urls {
+                    if url.contains('?') && scope_set.allows(url) {
+                        scan_targets.push(url.clone());
+                    }
+                }
+                for form in &result.forms {
+                    if form.method == "GET" && !form.inputs.is_empty() {
+                        let params: String = form
+                            .inputs
+                            .iter()
+                            .map(|i| format!("{}=test", i.name))
+                            .collect::<Vec<_>>()
+                            .join("&");
+                        let separator = if form.action.contains('?') { '&' } else { '?' };
+                        let target = format!("{}{separator}{params}", form.action);
+                        if scope_set.allows(&target) {
+                            scan_targets.push(target);
+                        }
+                    }
+                }
+            }
+            Err(error) => writer.info(&format!("  crawl {} failed: {error}", host.url)),
+        }
+        if scope_set.allows(&host.url) {
+            scan_targets.push(host.url.clone());
+        }
     }
     scan_targets.sort();
     scan_targets.dedup();
+    scan_targets.retain(|url| scope_set.allows(url));
 
     writer.info(&format!("  {} scan targets", scan_targets.len()));
-    let engine = scan::ScanEngine::new(client.clone(), writer.clone(), threads);
+    if target_client.budget_exhausted() {
+        writer.info("  request budget exhausted before scanning");
+        return Ok(());
+    }
+    let engine = scan::ScanEngine::new(target_client.clone(), writer.clone(), threads, profile);
     engine.scan_urls(scan_targets).await;
 
     Ok(())
+}
+
+/// Builds concrete URLs for one enumerated wildcard host. When HackerOne did
+/// not name a scheme we probe both HTTPS and HTTP; the scope guard still
+/// rejects either URL if its host/path is not in scope.
+fn enumeration_urls(root: &scope::EnumerationRoot, host: &str) -> Vec<String> {
+    let schemes: Vec<&str> = match root.scheme.as_deref() {
+        Some(scheme) => vec![scheme],
+        None => vec!["https", "http"],
+    };
+    schemes
+        .into_iter()
+        .map(|scheme| {
+            let mut url = format!("{scheme}://{host}");
+            if let Some(port) = root.port {
+                let default_port =
+                    (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+                if !default_port {
+                    url.push_str(&format!(":{port}"));
+                }
+            }
+            if let Some(path) = &root.path {
+                url.push_str(path);
+            }
+            url
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -88,23 +88,45 @@ huss auto -d target.com --depth 3 -t 20 -o report.json --format json
 
 ### Bounty (HackerOne)
 
-Pull HackerOne scopes and run the recon → probe → takeover → crawl → scan pipeline.
+Pull HackerOne scopes and run the recon → probe → takeover → crawl → scan pipeline. Live scanning is scope-gated in the HTTP client: requests, redirect hops, crawler links, form actions, and scanner payloads that fall outside the program's eligible web scope are refused. Target HTTP traffic also has a hard request budget and runtime cap.
 
 ```bash
-# One program
-huss bounty -p shopify --out results/
+# Scope plan only: talks to HackerOne, never sends traffic to program targets
+huss bounty -p shopify --plan-only --plan-out shopify-plan.json
 
-# Every bounty program; resumable per program
-huss bounty -p all --out results/ --depth 2
+# Plan every bounty program without touching targets
+huss bounty -p all --plan-only --plan-out plan.json
 
-# Scope-only: no subdomain enumeration, scan the exact in-scope URLs
-huss bounty -p all --no-subs --out results/
+# One program, live scan with explicit budget (safe scanners by default)
+huss bounty -p shopify --out results/ --max-requests 2000 --max-runtime 900
+
+# Opt into non-destructive read-only payload scanners, or every scanner
+huss bounty -p shopify --profile standard --out results/
+huss bounty -p shopify --profile intrusive --out results/
+
+# Scope-only: no subdomain enumeration, probe the exact in-scope URLs
+huss bounty -p shopify --no-subs --out results/
 ```
 
 `--out` is a directory: each program gets `<handle>.jsonl` plus a
 `<handle>.jsonl.done` marker when it completes. Re-running skips completed
 programs and appends to partial files without duplicating findings. Every
 finding carries the program handle in `extra.program`.
+
+Live `-p all` is intentionally refused. Bulk mode still needs one aggregate
+budget across programs; use `-p all --plan-only` to review all programs first,
+then run programs individually.
+
+Bounty-specific safety flags:
+
+| Flag | Description |
+|------|-------------|
+| `--plan-only` | Fetch and classify scopes; never create a target client |
+| `--plan-out` | Path for the JSON scope plan (default: `plan.json`) |
+| `--max-requests` | Hard cap on target requests for the program (default: 2000, 0 = unlimited) |
+| `--max-requests-per-host` | Hard cap per target host (default: 500, 0 = unlimited) |
+| `--max-runtime` | Abort the live pipeline after N seconds (default: 900, 0 = no limit) |
+| `--profile` | Scanner policy: `safe` (passive only, bounty default), `standard` (read-only payload scanners), `intrusive` (all scanners) |
 
 ### Report
 
@@ -127,12 +149,14 @@ cat findings.json | huss report -i -
 | `--user-agent` | Custom User-Agent |
 | `-H, --header` | Custom header (`key:value`), repeatable |
 | `-L, --follow-redirects` | Follow HTTP redirects |
+| `--insecure` | Disable TLS certificate verification (off by default; avoid for target scans) |
 | `-o, --output` | Output file |
 | `--format` | Output format: `text`, `json`, `jsonl` |
 | `-s, --silent` | Suppress informational output |
 | `--no-color` | Disable colored output |
 | `--min-severity` | Minimum severity: `critical`, `high`, `medium`, `low`, `info` |
 | `-b, --bounty` | Bounty mode — only high+ severity (shortcut for `--min-severity high`) |
+| `--profile` | Scanner policy: `safe`, `standard`, or `intrusive` (manual scans default to `intrusive`; bounty defaults to `safe`) |
 
 ## Scan Modules
 

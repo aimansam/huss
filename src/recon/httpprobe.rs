@@ -42,6 +42,9 @@ impl HttpProber {
                     };
 
                     for url in urls {
+                        if !client.allows_url(&url) {
+                            continue;
+                        }
                         if let Ok(result) = Self::probe_single(&client, &url).await {
                             if !silent {
                                 println!(

@@ -121,6 +121,9 @@ impl TakeoverChecker {
         let mut findings = Vec::new();
 
         for domain in domains {
+            if self.client.budget_exhausted() {
+                break;
+            }
             if let Ok(result) = self.check_domain(domain).await {
                 for f in result {
                     if !self.silent {

@@ -244,6 +244,13 @@ impl ScopeSet {
         if !matches!(url.scheme(), "http" | "https") {
             return false;
         }
+        // Servers normalize percent-encoded separators and dot segments at
+        // different stages. A URL such as /api/%2e%2e%2fadmin looks like it is
+        // under /api/ to the URL parser but can resolve to /admin on the
+        // target, so reject ambiguous paths instead of widening scope.
+        if path_escapes_scope(url.path()) {
+            return false;
+        }
         if self
             .deny
             .iter()
@@ -257,7 +264,6 @@ impl ScopeSet {
 
     /// Host-level check for subdomain enumeration. Path rules are not
     /// considered; only wildcard/exact host grants.
-    #[allow(dead_code)] // wired into subdomain enumeration in the next step
     pub fn allows_host(&self, host: &str) -> bool {
         if self
             .deny
@@ -631,6 +637,34 @@ fn normalize_path(path: &str) -> String {
     normalized
 }
 
+/// Rejects paths whose percent-decoded form contains a dot traversal segment.
+///
+/// `Url` normalizes plain `..` segments but leaves encoded separators (for
+/// example `%2f` or `%5c`) in place, so `/api/%2e%2e%2fadmin` can pass a
+/// `/api/*` prefix check while the target resolves it to `/admin`. Decode up to
+/// three layers (common proxy/framework double decoding) and fail closed when
+/// an encoded path is malformed.
+fn path_escapes_scope(path: &str) -> bool {
+    let mut decoded = path.to_string();
+    for _ in 0..3 {
+        if !decoded.contains('%') {
+            break;
+        }
+        let Ok(next) = urlencoding::decode(&decoded) else {
+            return true;
+        };
+        let next = next.into_owned();
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+
+    decoded
+        .split(['/', '\\'])
+        .any(|segment| matches!(segment, "." | "..") || segment.starts_with("..;"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +733,22 @@ mod tests {
         assert!(!scopes.allows("https://example.com/"));
         assert!(!scopes.allows("https://example.com/other"));
         assert!(!scopes.allows("https://example.com/apix"));
+    }
+
+    #[test]
+    fn encoded_traversal_cannot_escape_a_path_scope() {
+        let scopes = set(&[("URL", "https://example.com/api/*")]);
+        for url in [
+            "https://example.com/api/%2e%2e/admin",
+            "https://example.com/api/%2E%2E%2Fadmin",
+            "https://example.com/api/..%2fadmin",
+            "https://example.com/api/..%5cadmin",
+            "https://example.com/api/%252e%252e%252fadmin",
+            "https://example.com/api/..;/admin",
+        ] {
+            assert!(!scopes.allows(url), "{url} must not escape /api/");
+        }
+        assert!(scopes.allows("https://example.com/api/users%2F1"));
     }
 
     #[test]

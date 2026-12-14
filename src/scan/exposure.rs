@@ -1,9 +1,9 @@
 use anyhow::Result;
 use url::Url;
 
+use super::Scanner;
 use crate::client::HttpClient;
 use crate::output::{Finding, Severity};
-use super::Scanner;
 
 pub struct ExposureScanner;
 
@@ -24,7 +24,15 @@ struct PathCheck {
 const PATHS: &[PathCheck] = &[
     PathCheck {
         path: "/.env",
-        signatures: &["DB_PASSWORD", "DB_HOST", "API_KEY", "SECRET_KEY", "APP_KEY", "DATABASE_URL", "AWS_ACCESS_KEY"],
+        signatures: &[
+            "DB_PASSWORD",
+            "DB_HOST",
+            "API_KEY",
+            "SECRET_KEY",
+            "APP_KEY",
+            "DATABASE_URL",
+            "AWS_ACCESS_KEY",
+        ],
         finding_type: "exposed-env",
         severity: Severity::Critical,
         description: ".env file exposed with credentials",
@@ -277,7 +285,10 @@ impl Scanner for ExposureScanner {
         };
 
         // Get a baseline 404 to detect soft-404 pages
-        let not_found_body = match client.get(&format!("{}/aHR0cHM6Ly9ub3RoaW5n_{}", base, rand_path())).await {
+        let not_found_body = match client
+            .get(&format!("{}/aHR0cHM6Ly9ub3RoaW5n_{}", base, rand_path()))
+            .await
+        {
             Ok(resp) => {
                 let body = resp.text().await.unwrap_or_default();
                 body
@@ -301,7 +312,8 @@ impl Scanner for ExposureScanner {
                 continue;
             }
 
-            let content_type = resp.headers()
+            let content_type = resp
+                .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
@@ -315,18 +327,27 @@ impl Scanner for ExposureScanner {
 
             // For .env files: must NOT be HTML (Shopify storefronts, SPAs return HTML for all paths)
             if check.path == "/.env" || check.path == "/.aws/credentials" {
-                if content_type.contains("text/html") || body.trim_start().starts_with("<!doctype")
-                    || body.trim_start().starts_with("<!DOCTYPE") || body.trim_start().starts_with("<html")
+                if content_type.contains("text/html")
+                    || body.trim_start().starts_with("<!doctype")
+                    || body.trim_start().starts_with("<!DOCTYPE")
+                    || body.trim_start().starts_with("<html")
                 {
                     continue;
                 }
             }
 
-            // For actuator/debug endpoints: detect SPA catch-all routes
-            // If the response is HTML and matches the homepage size, it's a catch-all
-            if check.path.starts_with("/actuator") || check.path.starts_with("/debug") {
-                if content_type.contains("text/html") {
-                    continue; // Actuator endpoints return JSON, not HTML
+            // For actuator/debug endpoints and web.config: must NOT be HTML
+            // SPAs return HTML for all paths; real configs are XML/JSON/plaintext
+            if check.path.starts_with("/actuator")
+                || check.path.starts_with("/debug")
+                || check.path == "/web.config"
+            {
+                if content_type.contains("text/html")
+                    || body.trim_start().starts_with("<!doctype")
+                    || body.trim_start().starts_with("<!DOCTYPE")
+                    || body.trim_start().starts_with("<html")
+                {
+                    continue;
                 }
             }
 
@@ -379,7 +400,10 @@ impl Scanner for ExposureScanner {
         // Check GraphQL introspection separately (POST request)
         let graphql_url = format!("{}/graphql", base);
         let gql_body = r#"{"query":"{__schema{types{name}}}"}"#;
-        if let Ok(resp) = client.post(&graphql_url, gql_body, "application/json").await {
+        if let Ok(resp) = client
+            .post(&graphql_url, gql_body, "application/json")
+            .await
+        {
             if resp.status().as_u16() == 200 {
                 let body = resp.text().await.unwrap_or_default();
                 if body.contains("__schema") && body.contains("types") && body.contains("name") {
